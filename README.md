@@ -1,13 +1,12 @@
 # twominutes
 AR Electrical Wall Mapping Project
 
-**1. Project Overview
-**
+__1. Project Overview__
+
 
 This project uses Augmented Reality (AR) to visualize hidden electrical wiring inside walls. By pointing a mobile device at a wall, users can see an overlaid digital representation of electrical paths, switches, and sockets. The goal is to improve safety, avoid accidental drilling into live wires, and demonstrate a practical AR use case using simple and accessible tools.
 
-**2. Project Flow (Step-by-Step)
-**
+__2. Project Flow (Step-by-Step)__
 
 Step 1: Wall Detection
 
@@ -39,8 +38,7 @@ The user can visually inspect wiring locations before drilling or making changes
 
 The app demonstrates how AR can reveal hidden infrastructure.
 
-**3. Tech Stack (Simple & Beginner-Friendly)
-**
+__3. Tech Stack (Simple & Beginner-Friendly)__
 
 Frontend / AR Layer
 
@@ -68,8 +66,7 @@ Android Studio / Xcode – For building and testing on devices.
 
 The tech stack is intentionally kept simple to ensure fast development, easy learning, and smooth execution within a student project timeline.
 
-**Team members:
-**
+__Team members:__
 
 Dhruv Sood 102315237
 
