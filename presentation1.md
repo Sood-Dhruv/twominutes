@@ -31,3 +31,9 @@ The accuracy of the AR overlay depends on camera tracking and lighting condition
 **Conclusion**
 
 This project helped us understand how AR can be applied to real-world problems in a simple way. Even though the solution is basic, it shows the potential of combining engineering knowledge with emerging technologies. Through this project, we learned planning, teamwork, and practical implementation of AR concepts.
+
+
+__Videos and Tutorials being followed__
+1. Unity AR Foundation
+2. Simple AR App in Unity
+3. ARCore Basics Explained
