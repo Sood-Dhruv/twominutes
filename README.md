@@ -1,78 +1,99 @@
-# twominutes
-AR Electrical Wall Mapping Project
-
-__Articles:__  
-[Presentation](https://past-muse-8da.notion.site/AR-Electrical-Wall-Mapping-Project-3029752bae968093a5bbd06f5d572644)  
-[Solutions](https://past-muse-8da.notion.site/Addressing-the-Project-Limitations-and-Questions-3029752bae96809abe0dc59caff5c2cc?source=copy_link)
+# __⏱️ TwoMinutes__  
+## __AR Electrical Wall Mapping Project__
 
 
-__1. Project Overview__
+
+## __Articles__
+- 🔗 __[Project Presentation](https://past-muse-8da.notion.site/AR-Electrical-Wall-Mapping-Project-3029752bae968093a5bbd06f5d572644)__  
+- 🔗 __[Solutions & Limitations](https://past-muse-8da.notion.site/Addressing-the-Project-Limitations-and-Questions-3029752bae96809abe0dc59caff5c2cc?source=copy_link)__
 
 
-This project uses Augmented Reality (AR) to visualize hidden electrical wiring inside walls. By pointing a mobile device at a wall, users can see an overlaid digital representation of electrical paths, switches, and sockets. The goal is to improve safety, avoid accidental drilling into live wires, and demonstrate a practical AR use case using simple and accessible tools.
 
-__2. Project Flow (Step-by-Step)__
+## __1. Project Overview__
 
-Step 1: Wall Detection
+This project uses __Augmented Reality (AR)__ to visualize __hidden electrical wiring inside walls__.
 
-The AR app detects a flat wall surface using the device camera.
+By pointing a mobile device at a wall, users can see a __digital overlay__ representing:
+- __Electrical wiring paths__  
+- __Switch connections__  
+- __Socket placements__  
 
-Plane detection is used to understand where the wall exists in real space.
+### __Objective__
+- Improve __safety__  
+- Prevent __accidental drilling into live wires__  
+- Demonstrate a __practical and real-world AR use case__ using simple and accessible tools  
 
-Step 2: Reference Placement
 
-A reference point (tap on screen or marker) is used to fix the position of the electrical map.
 
-This ensures the wiring overlay stays stable on the wall.
+## __2. Project Flow (Step-by-Step)__
 
-Step 3: Electrical Mapping Overlay
+### __Step 1: Wall Detection__
+- The AR app detects a __flat wall surface__ using the device camera  
+- __Plane detection__ is used to understand where the wall exists in real space  
 
-Predefined electrical wiring paths are loaded (stored as simple coordinates or models).
 
-These paths are rendered as 3D lines on top of the detected wall.
 
-Step 4: User Interaction
+### __Step 2: Reference Placement__
+- A __reference point__ (tap on screen or marker) is used to fix the position of the electrical map  
+- This ensures the wiring overlay stays __stable and aligned__ on the wall  
 
-Users can toggle visibility of wiring.
 
-Different colors indicate different electrical paths (live wire, switch line, socket line).
 
-Step 5: Visualization & Safety Use Case
+### __Step 3: Electrical Mapping Overlay__
+- __Predefined electrical wiring paths__ are loaded  
+- Data is stored as __simple coordinates or 3D models__  
+- These paths are rendered as __3D lines__ on top of the detected wall  
 
-The user can visually inspect wiring locations before drilling or making changes.
 
-The app demonstrates how AR can reveal hidden infrastructure.
 
-__3. Tech Stack (Simple & Beginner-Friendly)__
+### __Step 4: User Interaction__
+- Users can __toggle visibility of wiring__  
+- __Color coding__ is used to indicate different electrical paths:
+  - 🔴 __Live wire__  
+  - 🔵 __Switch line__  
+  - 🟢 __Socket line__  
 
-Frontend / AR Layer
 
-Unity – Game engine used to build the AR application.
 
-AR Foundation – To handle AR features like plane detection and tracking.
+### __Step 5: Visualization & Safety Use Case__
+- Users can __visually inspect wiring locations__ before drilling or making changes  
+- The app demonstrates how AR can __reveal hidden infrastructure__  
 
-AR Platform
 
-ARCore (Android) or ARKit (iOS) – For camera tracking and surface detection.
 
-Data Handling
+## __3. Tech Stack (Simple & Beginner-Friendly)__
 
-JSON Files – To store predefined electrical wiring coordinates and metadata.
+### __Frontend / AR Layer__
+- __Unity__ – Game engine used to build the AR application  
+- __AR Foundation__ – Handles AR features like plane detection and tracking  
 
-Programming Language
 
-C# – Used in Unity for scripting logic and interactions.
 
-Tools
+### __AR Platform__
+- __ARCore__ (Android)  
+- __ARKit__ (iOS)  
 
-Unity Hub – Project management.
 
-Android Studio / Xcode – For building and testing on devices.
 
-The tech stack is intentionally kept simple to ensure fast development, easy learning, and smooth execution within a student project timeline.
+### __Data Handling__
+- __JSON Files__ – Store predefined electrical wiring coordinates and metadata  
 
-__Team members:__
 
-Dhruv Sood 102315237
 
-Twinkle    102315240
+### __Programming Language__
+- __C#__ – Used in Unity for scripting logic and interactions  
+
+
+
+### __Tools__
+- __Unity Hub__ – Project management  
+- __Android Studio / Xcode__ – Building and testing on devices  
+
+> __The tech stack is intentionally kept simple to ensure fast development, easy learning, and smooth execution within a student project timeline.__
+
+
+
+## __Team Members__
+
+- __Dhruv Sood__ — `102315237`  
+- __Twinkle__ — `102315240`
