@@ -39,5 +39,4 @@ __Videos and Tutorials being followed__
 3. ARCore Basics Explained
 
 
-published article:
-https://past-muse-8da.notion.site/AR-Electrical-Wall-Mapping-Project-3029752bae968093a5bbd06f5d572644
+[Published article](https://past-muse-8da.notion.site/AR-Electrical-Wall-Mapping-Project-3029752bae968093a5bbd06f5d572644)
