@@ -1,10 +1,76 @@
 # twominutes
-This repository contains our Augmented Reality (AR) project that visualizes the electrical mapping inside a wall. The project allows users to see hidden electrical wiring by overlaying digital information onto the real wall using a device camera.
+AR Electrical Wall Mapping Project
 
-The main aim is to make it easier and safer to understand where electrical connections are present without breaking or drilling into the wall. This can help prevent accidental damage, improve safety, and make electrical planning more convenient. The project focuses on basic AR interaction and clear visualization to demonstrate how AR can be used in real-world infrastructure problems.
+**1. Project Overview
+**
 
+This project uses Augmented Reality (AR) to visualize hidden electrical wiring inside walls. By pointing a mobile device at a wall, users can see an overlaid digital representation of electrical paths, switches, and sockets. The goal is to improve safety, avoid accidental drilling into live wires, and demonstrate a practical AR use case using simple and accessible tools.
 
-Team members:
+**2. Project Flow (Step-by-Step)
+**
+
+Step 1: Wall Detection
+
+The AR app detects a flat wall surface using the device camera.
+
+Plane detection is used to understand where the wall exists in real space.
+
+Step 2: Reference Placement
+
+A reference point (tap on screen or marker) is used to fix the position of the electrical map.
+
+This ensures the wiring overlay stays stable on the wall.
+
+Step 3: Electrical Mapping Overlay
+
+Predefined electrical wiring paths are loaded (stored as simple coordinates or models).
+
+These paths are rendered as 3D lines on top of the detected wall.
+
+Step 4: User Interaction
+
+Users can toggle visibility of wiring.
+
+Different colors indicate different electrical paths (live wire, switch line, socket line).
+
+Step 5: Visualization & Safety Use Case
+
+The user can visually inspect wiring locations before drilling or making changes.
+
+The app demonstrates how AR can reveal hidden infrastructure.
+
+**3. Tech Stack (Simple & Beginner-Friendly)
+**
+
+Frontend / AR Layer
+
+Unity – Game engine used to build the AR application.
+
+AR Foundation – To handle AR features like plane detection and tracking.
+
+AR Platform
+
+ARCore (Android) or ARKit (iOS) – For camera tracking and surface detection.
+
+Data Handling
+
+JSON Files – To store predefined electrical wiring coordinates and metadata.
+
+Programming Language
+
+C# – Used in Unity for scripting logic and interactions.
+
+Tools
+
+Unity Hub – Project management.
+
+Android Studio / Xcode – For building and testing on devices.
+
+The tech stack is intentionally kept simple to ensure fast development, easy learning, and smooth execution within a student project timeline.
+
+**Team members:
+**
 
 Dhruv Sood 102315237
+
 Twinkle    102315240
