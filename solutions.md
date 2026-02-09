@@ -24,5 +24,5 @@ __Conclusion__
 
 These questions helped us realize that a good project is not only about implementation but also about communication, relevance, and evaluation. By addressing the audience, clearly establishing the need, and defining simple evaluation methods, we were able to improve our understanding of the project and present it in a more structured way.
 
-published article:
-https://past-muse-8da.notion.site/Addressing-the-Project-Limitations-and-Questions-3029752bae96809abe0dc59caff5c2cc?source=copy_link
+[Published article](https://past-muse-8da.notion.site/Addressing-the-Project-Limitations-and-Questions-3029752bae96809abe0dc59caff5c2cc?source=copy_link
+)
