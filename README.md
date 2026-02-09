@@ -1,6 +1,11 @@
 # twominutes
 AR Electrical Wall Mapping Project
 
+Articles:
+[Presentation](https://past-muse-8da.notion.site/AR-Electrical-Wall-Mapping-Project-3029752bae968093a5bbd06f5d572644)
+[Solutions]((https://past-muse-8da.notion.site/Addressing-the-Project-Limitations-and-Questions-3029752bae96809abe0dc59caff5c2cc?source=copy_link))
+
+
 __1. Project Overview__
 
 
