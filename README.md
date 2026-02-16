@@ -73,4 +73,3 @@ This trade-off enables instant deployment and universal access.
 
 ---
 
-⭐ If you like the project, consider starring the repo!
