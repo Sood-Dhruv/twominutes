@@ -1,0 +1,472 @@
+"use client";
+
+import { useEffect, useRef, useState, useCallback } from "react";
+import { loadCV } from "@/lib/cv";
+import { startCamera, getCameras } from "@/lib/cam";
+import { startVision, resetVisionState } from "@/lib/vision";
+import { addAnchor, getAnchors, setAnchors, setAnchorLabel } from "@/lib/anchors";
+import {
+  startWire, extendWire, endWire, clearWires, undoLastWire,
+  getWires, setWireLabel, setWireColor,
+  exportSession, parseImportedSession, restoreSession,
+} from "@/lib/wires";
+import { startIMU } from "@/lib/imu";
+
+type Mode = "anchor" | "wire";
+type UIState = "normal" | "labelWire" | "labelAnchor" | "exportChooseAnchor" | "importTap" | "exportNaming";
+
+const WIRE_COLORS = ["#FF3B30", "#FF9500", "#34C759", "#007AFF", "#AF52DE"];
+
+export default function Page() {
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+
+  const [status, setStatus] = useState("Initializing...");
+  const [cams, setCams] = useState<MediaDeviceInfo[]>([]);
+  const [camId, setCamId] = useState<string | null>(null);
+  const [mode, setMode] = useState<Mode>("wire");
+  const [wireCount, setWireCount] = useState(0);
+  const [imuActive, setImuActive] = useState(false);
+
+  const [uiState, setUiState] = useState<UIState>("normal");
+  const [selectedWireId, setSelectedWireId] = useState<string | null>(null);
+  const [selectedAnchorIdx, setSelectedAnchorIdx] = useState<number | null>(null);
+  const [labelInput, setLabelInput] = useState("");
+  const [sessionLabel, setSessionLabel] = useState("");
+  const [pendingSession, setPendingSession] = useState<any>(null);
+  const [exportAnchorIdx, setExportAnchorIdx] = useState<number | null>(null);
+
+  const startedRef = useRef(false);
+  const drawingRef = useRef(false);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  // ── Boot ───────────────────────────────────────────────────────────────────
+  useEffect(() => {
+    const boot = async () => {
+      if (startedRef.current) return;
+      startedRef.current = true;
+      try {
+        setStatus("Loading OpenCV...");
+        await loadCV();
+        const video = videoRef.current!;
+        setStatus("Starting camera...");
+        await startCamera(video);
+        setStatus("Fetching cameras...");
+        const devices = await getCameras();
+        setCams(devices);
+        if (devices[0]) setCamId(devices[0].deviceId);
+        // Try IMU automatically — works on Android, may need gesture on iOS
+        const imuOk = await startIMU();
+        setImuActive(imuOk);
+        setStatus("Starting AR...");
+        startVision(video, canvasRef.current!);
+        setStatus("Ready");
+      } catch (err) {
+        console.error(err);
+        setStatus("Camera error — reload page");
+      }
+    };
+    boot();
+  }, []);
+
+  // iOS requires IMU permission from a user gesture — button for that
+  const handleRequestIMU = async () => {
+    const ok = await startIMU();
+    setImuActive(ok);
+    if (!ok) alert("Motion permission denied. IMU tracking won't be available.");
+  };
+
+  const handleSwitchCamera = async (id: string) => {
+    if (id === camId) return;
+    setCamId(id);
+    setStatus("Switching camera...");
+    try {
+      resetVisionState();
+      const video = videoRef.current!;
+      await startCamera(video, id);
+      startVision(video, canvasRef.current!);
+      setStatus("Ready");
+    } catch (err) {
+      setStatus("Camera switch failed");
+    }
+  };
+
+  // ── Coordinate helper ──────────────────────────────────────────────────────
+  const toCanvasCoords = useCallback((clientX: number, clientY: number) => {
+    const canvas = canvasRef.current!;
+    const rect = canvas.getBoundingClientRect();
+    return {
+      x: (clientX - rect.left) * (canvas.width / rect.width),
+      y: (clientY - rect.top) * (canvas.height / rect.height),
+    };
+  }, []);
+
+  // ── Hit testing — uses CSS pixels for comparison ───────────────────────────
+  // Anchor hit target: 44px radius (large for mobile fingers)
+  const hitTestAnchor = useCallback((clientX: number, clientY: number, threshold = 44) => {
+    const canvas = canvasRef.current!;
+    const rect = canvas.getBoundingClientRect();
+    const scaleX = canvas.width / rect.width;
+    const scaleY = canvas.height / rect.height;
+    const anchors = getAnchors();
+    for (let i = 0; i < anchors.length; i++) {
+      const a = anchors[i];
+      // Convert world coords back to CSS pixel space for comparison
+      const ax = a.wx / scaleX + rect.left;
+      const ay = a.wy / scaleY + rect.top;
+      if (Math.hypot(clientX - ax, clientY - ay) < threshold) return i;
+    }
+    return null;
+  }, []);
+
+  // Wire hit target: 24px radius on midpoint
+  const hitTestWire = useCallback((clientX: number, clientY: number, threshold = 24) => {
+    const canvas = canvasRef.current!;
+    const rect = canvas.getBoundingClientRect();
+    const scaleX = canvas.width / rect.width;
+    const scaleY = canvas.height / rect.height;
+    for (const wire of getWires()) {
+      const mid = wire.points[Math.floor(wire.points.length / 2)];
+      if (!mid) continue;
+      const wx = mid.wx / scaleX + rect.left;
+      const wy = mid.wy / scaleY + rect.top;
+      if (Math.hypot(clientX - wx, clientY - wy) < threshold) return wire.id;
+    }
+    return null;
+  }, []);
+
+  // ── Pointer handlers ───────────────────────────────────────────────────────
+  const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    e.currentTarget.setPointerCapture(e.pointerId);
+
+    // Import re-localization tap
+    if (uiState === "importTap") {
+      const { x, y } = toCanvasCoords(e.clientX, e.clientY);
+      const result = restoreSession(pendingSession, x, y);
+      setAnchors(result.anchors);
+      setWireCount(getWires().length);
+      setPendingSession(null);
+      setUiState("normal");
+      setStatus("Session restored!");
+      setTimeout(() => setStatus("Ready"), 2000);
+      return;
+    }
+
+    // Export: tap an anchor to choose it as reference
+    if (uiState === "exportChooseAnchor") {
+      const anchorIdx = hitTestAnchor(e.clientX, e.clientY);
+      if (anchorIdx !== null) {
+        setExportAnchorIdx(anchorIdx);
+        setUiState("exportNaming");
+      }
+      return;
+    }
+
+    if (uiState !== "normal") return;
+
+    if (mode === "anchor") {
+      // Tap existing anchor → label it
+      const anchorIdx = hitTestAnchor(e.clientX, e.clientY);
+      if (anchorIdx !== null) {
+        setSelectedAnchorIdx(anchorIdx);
+        setLabelInput(getAnchors()[anchorIdx].label);
+        setUiState("labelAnchor");
+        return;
+      }
+      // Tap empty space → place new anchor
+      const { x, y } = toCanvasCoords(e.clientX, e.clientY);
+      addAnchor(x, y);
+      return;
+    }
+
+    // Wire mode: tap existing wire → label it
+    const wireId = hitTestWire(e.clientX, e.clientY);
+    if (wireId) {
+      const wire = getWires().find(w => w.id === wireId);
+      setSelectedWireId(wireId);
+      setLabelInput(wire?.label ?? "");
+      setUiState("labelWire");
+      return;
+    }
+
+    // Tap empty space → start drawing
+    const { x, y } = toCanvasCoords(e.clientX, e.clientY);
+    startWire(x, y);
+    drawingRef.current = true;
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (mode !== "wire" || !drawingRef.current) return;
+    const { x, y } = toCanvasCoords(e.clientX, e.clientY);
+    extendWire(x, y);
+  };
+
+  const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (mode === "wire" && drawingRef.current) {
+      const { x, y } = toCanvasCoords(e.clientX, e.clientY);
+      extendWire(x, y);
+      endWire();
+      drawingRef.current = false;
+      setWireCount(c => c + 1);
+    }
+  };
+
+  const handlePointerCancel = () => {
+    if (drawingRef.current) { endWire(); drawingRef.current = false; }
+  };
+
+  // ── Export ─────────────────────────────────────────────────────────────────
+  const handleExportStart = () => {
+    if (getAnchors().length === 0) {
+      alert("Place at least one labeled anchor on a fixed landmark (e.g. AC plug) before exporting.");
+      return;
+    }
+    if (getWires().length === 0) {
+      alert("Draw at least one wire before exporting.");
+      return;
+    }
+    setUiState("exportChooseAnchor");
+  };
+
+  const handleExportFinalize = () => {
+    if (exportAnchorIdx === null) return;
+    try {
+      const anchors = getAnchors();
+      const json = exportSession(anchors, exportAnchorIdx, sessionLabel || "My Session");
+      const blob = new Blob([json], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `wallmapper-${(sessionLabel || "session").replace(/\s+/g, "-")}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      setUiState("normal");
+      setExportAnchorIdx(null);
+      setSessionLabel("");
+    } catch (e) {
+      alert("Export failed: " + e);
+    }
+  };
+
+  // ── Import ─────────────────────────────────────────────────────────────────
+  const handleImport = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = (ev) => {
+      const json = ev.target?.result as string;
+      const session = parseImportedSession(json);
+      if (!session) { alert("Invalid session file."); return; }
+      setPendingSession(session);
+      setUiState("importTap");
+      setStatus(`Tap the reference point on your wall`);
+    };
+    reader.readAsText(file);
+    e.target.value = "";
+  };
+
+  return (
+    <main style={styles.root}>
+      {/* Status bar */}
+      <div style={styles.status}>
+        {status}
+        {imuActive && <span style={styles.imuBadge}>📡 IMU</span>}
+      </div>
+
+      <video ref={videoRef} autoPlay playsInline muted style={styles.video} />
+      <canvas
+        ref={canvasRef}
+        style={{
+          ...styles.canvas,
+          cursor: uiState === "importTap" || uiState === "exportChooseAnchor"
+            ? "crosshair" : "default",
+        }}
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={handlePointerUp}
+        onPointerCancel={handlePointerCancel}
+      />
+
+      {/* Camera switcher */}
+      {cams.length > 1 && uiState === "normal" && (
+        <select style={styles.camSelect} value={camId ?? ""}
+          onChange={e => handleSwitchCamera(e.target.value)}>
+          {cams.map((c, i) => (
+            <option key={c.deviceId} value={c.deviceId}>Camera {i + 1}</option>
+          ))}
+        </select>
+      )}
+
+      {/* ── Main toolbar ── */}
+      {uiState === "normal" && (
+        <>
+          <div style={styles.toolbar}>
+            <div style={styles.modeGroup}>
+              <button
+                style={{ ...styles.modeBtn, ...(mode === "wire" ? styles.modeBtnActive : {}) }}
+                onClick={() => setMode("wire")}>✏️ Wire</button>
+              <button
+                style={{ ...styles.modeBtn, ...(mode === "anchor" ? styles.modeBtnActive : {}) }}
+                onClick={() => setMode("anchor")}>📍 Anchor</button>
+            </div>
+            <div style={styles.actionGroup}>
+              {/* IMU button — shown when IMU not yet granted (mainly iOS) */}
+              {!imuActive && (
+                <button
+                  style={{ ...styles.actionBtn, borderColor: "rgba(255,200,0,0.5)", color: "#FFD60A" }}
+                  onClick={handleRequestIMU}>
+                  📡 IMU
+                </button>
+              )}
+              <button style={styles.actionBtn}
+                onClick={() => { undoLastWire(); setWireCount(c => Math.max(0, c - 1)); }}
+                disabled={wireCount === 0}>↩</button>
+              <button style={styles.actionBtn}
+                onClick={() => { clearWires(); setWireCount(0); }}
+                disabled={wireCount === 0}>🗑</button>
+              <button style={styles.actionBtn} onClick={handleExportStart}
+                disabled={wireCount === 0}>⬆️</button>
+              <button style={styles.actionBtn}
+                onClick={() => fileInputRef.current?.click()}>⬇️</button>
+            </div>
+          </div>
+          <div style={styles.hint}>
+            {mode === "wire"
+              ? "Drag to draw • Tap wire midpoint to label"
+              : "Tap to place • Tap anchor to label it"}
+          </div>
+        </>
+      )}
+
+      {/* ── Label wire modal ── */}
+      {uiState === "labelWire" && selectedWireId && (
+        <div style={styles.modal}>
+          <div style={styles.modalBox}>
+            <div style={styles.modalTitle}>Label this wire</div>
+            <input style={styles.modalInput} value={labelInput}
+              onChange={e => setLabelInput(e.target.value)}
+              placeholder='e.g. "220V", "Cat6 Ethernet"' autoFocus />
+            <div style={styles.modalTitle}>Color</div>
+            <div style={styles.colorRow}>
+              {WIRE_COLORS.map(c => (
+                <div key={c} style={{
+                  ...styles.colorSwatch, background: c,
+                  border: getWires().find(w => w.id === selectedWireId)?.color === c
+                    ? "3px solid white" : "3px solid transparent"
+                }} onClick={() => setWireColor(selectedWireId, c)} />
+              ))}
+            </div>
+            <div style={styles.modalBtns}>
+              <button style={styles.modalBtn} onClick={() => {
+                setWireLabel(selectedWireId, labelInput);
+                setUiState("normal");
+              }}>Save</button>
+              <button style={{ ...styles.modalBtn, ...styles.modalBtnSecondary }}
+                onClick={() => setUiState("normal")}>Cancel</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ── Label anchor modal ── */}
+      {uiState === "labelAnchor" && selectedAnchorIdx !== null && (
+        <div style={styles.modal}>
+          <div style={styles.modalBox}>
+            <div style={styles.modalTitle}>Label this anchor</div>
+            <div style={styles.modalSub}>
+              Use a recognizable name — you'll tap this exact spot when reimporting
+            </div>
+            <input style={styles.modalInput} value={labelInput}
+              onChange={e => setLabelInput(e.target.value)}
+              placeholder='e.g. "AC Plug", "Light Switch"' autoFocus />
+            <div style={styles.modalBtns}>
+              <button style={styles.modalBtn} onClick={() => {
+                setAnchorLabel(selectedAnchorIdx, labelInput);
+                setUiState("normal");
+              }}>Save</button>
+              <button style={{ ...styles.modalBtn, ...styles.modalBtnSecondary }}
+                onClick={() => setUiState("normal")}>Cancel</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ── Export: choose reference anchor ── */}
+      {uiState === "exportChooseAnchor" && (
+        <div style={styles.topBanner}>
+          <span>📍 Tap the anchor to use as your reference point</span>
+          <button style={styles.bannerBtn} onClick={() => setUiState("normal")}>Cancel</button>
+        </div>
+      )}
+
+      {/* ── Export: name session ── */}
+      {uiState === "exportNaming" && (
+        <div style={styles.modal}>
+          <div style={styles.modalBox}>
+            <div style={styles.modalTitle}>Name this session</div>
+            <div style={styles.modalSub}>
+              Reference: <b style={{ color: "white" }}>
+                {getAnchors()[exportAnchorIdx!]?.label || `Anchor ${exportAnchorIdx}`}
+              </b>
+            </div>
+            <input style={styles.modalInput} value={sessionLabel}
+              onChange={e => setSessionLabel(e.target.value)}
+              placeholder='e.g. "Living Room AC Wall"' autoFocus />
+            <div style={styles.modalBtns}>
+              <button style={styles.modalBtn} onClick={handleExportFinalize}>⬆️ Download</button>
+              <button style={{ ...styles.modalBtn, ...styles.modalBtnSecondary }}
+                onClick={() => setUiState("normal")}>Cancel</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ── Import: waiting for re-localization tap ── */}
+      {uiState === "importTap" && (
+        <div style={styles.topBanner}>
+          <span>
+            👆 Tap exactly on: <b>
+              {pendingSession?.anchors[pendingSession?.referenceAnchorIndex]?.label || "reference point"}
+            </b>
+          </span>
+          <button style={styles.bannerBtn} onClick={() => {
+            setUiState("normal");
+            setPendingSession(null);
+            setStatus("Ready");
+          }}>Cancel</button>
+        </div>
+      )}
+
+      <input ref={fileInputRef} type="file" accept=".json"
+        style={{ display: "none" }} onChange={handleImport} />
+    </main>
+  );
+}
+
+const styles: Record<string, React.CSSProperties> = {
+  root: { position: "fixed", inset: 0, background: "black", userSelect: "none", WebkitUserSelect: "none" },
+  video: { position: "absolute", inset: 0, width: "100%", height: "100%", objectFit: "cover" },
+  canvas: { position: "absolute", inset: 0, width: "100%", height: "100%", background: "transparent", touchAction: "none" },
+  status: { position: "absolute", top: 12, left: 12, color: "lime", fontFamily: "monospace", fontSize: 12, zIndex: 20, background: "rgba(0,0,0,0.4)", padding: "2px 8px", borderRadius: 4, display: "flex", alignItems: "center", gap: 8 },
+  imuBadge: { fontSize: 11, color: "#FFD60A", background: "rgba(255,214,10,0.15)", padding: "1px 6px", borderRadius: 4, border: "1px solid rgba(255,214,10,0.3)" },
+  camSelect: { position: "absolute", top: 12, right: 12, zIndex: 20, background: "rgba(0,0,0,0.6)", color: "white", border: "1px solid rgba(255,255,255,0.3)", borderRadius: 6, padding: "4px 8px", fontSize: 13 },
+  toolbar: { position: "absolute", bottom: 32, left: "50%", transform: "translateX(-50%)", display: "flex", gap: 10, alignItems: "center", zIndex: 20, background: "rgba(0,0,0,0.55)", backdropFilter: "blur(8px)", borderRadius: 16, padding: "10px 16px", border: "1px solid rgba(255,255,255,0.15)", flexWrap: "wrap", justifyContent: "center", maxWidth: "95vw" },
+  modeGroup: { display: "flex", gap: 6 },
+  modeBtn: { background: "rgba(255,255,255,0.1)", color: "rgba(255,255,255,0.7)", border: "1px solid rgba(255,255,255,0.2)", borderRadius: 10, padding: "10px 16px", fontSize: 15, cursor: "pointer", fontFamily: "system-ui, sans-serif" },
+  modeBtnActive: { background: "rgba(0,150,255,0.4)", color: "white", border: "1px solid rgba(0,150,255,0.7)" },
+  actionGroup: { display: "flex", gap: 6, borderLeft: "1px solid rgba(255,255,255,0.15)", paddingLeft: 10 },
+  actionBtn: { background: "rgba(255,255,255,0.08)", color: "rgba(255,255,255,0.7)", border: "1px solid rgba(255,255,255,0.15)", borderRadius: 10, padding: "10px 14px", fontSize: 15, cursor: "pointer", fontFamily: "system-ui, sans-serif" },
+  hint: { position: "absolute", bottom: 110, left: "50%", transform: "translateX(-50%)", color: "rgba(255,255,255,0.5)", fontSize: 12, fontFamily: "system-ui, sans-serif", zIndex: 20, pointerEvents: "none", whiteSpace: "nowrap" },
+  modal: { position: "absolute", inset: 0, zIndex: 50, display: "flex", alignItems: "center", justifyContent: "center", background: "rgba(0,0,0,0.65)", backdropFilter: "blur(6px)" },
+  modalBox: { background: "#1c1c1e", border: "1px solid rgba(255,255,255,0.15)", borderRadius: 18, padding: 24, width: 320, maxWidth: "92vw", display: "flex", flexDirection: "column", gap: 14 },
+  modalTitle: { color: "white", fontFamily: "system-ui, sans-serif", fontSize: 17, fontWeight: 600 },
+  modalSub: { color: "rgba(255,255,255,0.45)", fontFamily: "system-ui, sans-serif", fontSize: 13 },
+  modalInput: { background: "rgba(255,255,255,0.08)", border: "1px solid rgba(255,255,255,0.2)", borderRadius: 10, padding: "12px 14px", color: "white", fontFamily: "system-ui, sans-serif", fontSize: 15, outline: "none" },
+  modalBtns: { display: "flex", gap: 10 },
+  modalBtn: { flex: 1, background: "rgba(0,150,255,0.4)", color: "white", border: "1px solid rgba(0,150,255,0.6)", borderRadius: 12, padding: "12px", fontSize: 15, cursor: "pointer", fontFamily: "system-ui, sans-serif" },
+  modalBtnSecondary: { background: "rgba(255,255,255,0.08)", border: "1px solid rgba(255,255,255,0.15)", color: "rgba(255,255,255,0.7)" },
+  colorRow: { display: "flex", gap: 12, flexWrap: "wrap" },
+  colorSwatch: { width: 34, height: 34, borderRadius: "50%", cursor: "pointer" },
+  topBanner: { position: "absolute", top: 0, left: 0, right: 0, zIndex: 30, background: "rgba(0,0,0,0.8)", backdropFilter: "blur(8px)", padding: "16px", display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, color: "rgba(255,255,255,0.85)", fontFamily: "system-ui, sans-serif", fontSize: 14, borderBottom: "1px solid rgba(255,255,255,0.12)" },
+  bannerBtn: { background: "rgba(255,255,255,0.1)", color: "white", border: "1px solid rgba(255,255,255,0.2)", borderRadius: 8, padding: "8px 16px", fontSize: 14, cursor: "pointer", fontFamily: "system-ui, sans-serif", whiteSpace: "nowrap" },
+};
