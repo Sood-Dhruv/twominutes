@@ -1,15 +1,20 @@
-// anchors.ts — now supports labels for use as reference points
+// anchors.ts
 
 export type UserAnchor = {
   wx: number;
   wy: number;
   label: string;
+  id: string;
 };
 
 let userAnchors: UserAnchor[] = [];
 
-export function addAnchor(wx: number, wy: number, label = "") {
-  userAnchors.push({ wx, wy, label });
+function makeId() { return Math.random().toString(36).slice(2, 9); }
+
+export function addAnchor(wx: number, wy: number, label = ""): UserAnchor {
+  const a: UserAnchor = { wx, wy, label, id: makeId() };
+  userAnchors.push(a);
+  return a;
 }
 
 export function getAnchors(): UserAnchor[] { return userAnchors; }
@@ -24,4 +29,21 @@ export function setAnchors(anchors: UserAnchor[]) { userAnchors = anchors; }
 
 export function applyWorldShift(dx: number, dy: number) {
   for (const a of userAnchors) { a.wx += dx; a.wy += dy; }
+}
+
+/**
+ * Returns the nearest anchor and its index, or null if none exist.
+ * Used by wires to find their owner at draw time.
+ */
+export function getNearestAnchor(
+  wx: number, wy: number
+): { anchor: UserAnchor; index: number } | null {
+  if (userAnchors.length === 0) return null;
+  let best = 0;
+  let bestDist = Infinity;
+  for (let i = 0; i < userAnchors.length; i++) {
+    const d = Math.hypot(userAnchors[i].wx - wx, userAnchors[i].wy - wy);
+    if (d < bestDist) { bestDist = d; best = i; }
+  }
+  return { anchor: userAnchors[best], index: best };
 }

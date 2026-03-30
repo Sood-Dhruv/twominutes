@@ -7,7 +7,7 @@ import { startVision, resetVisionState } from "@/lib/vision";
 import { addAnchor, getAnchors, setAnchors, setAnchorLabel } from "@/lib/anchors";
 import {
   startWire, extendWire, endWire, clearWires, undoLastWire,
-  getWires, setWireLabel, setWireColor,
+  getWires, getWireWorldPoints, setWireLabel, setWireColor,
   exportSession, parseImportedSession, restoreSession,
 } from "@/lib/wires";
 import { startIMU } from "@/lib/imu";
@@ -55,7 +55,6 @@ export default function Page() {
         const devices = await getCameras();
         setCams(devices);
         if (devices[0]) setCamId(devices[0].deviceId);
-        // Try IMU automatically — works on Android, may need gesture on iOS
         const imuOk = await startIMU();
         setImuActive(imuOk);
         setStatus("Starting AR...");
@@ -69,7 +68,6 @@ export default function Page() {
     boot();
   }, []);
 
-  // iOS requires IMU permission from a user gesture — button for that
   const handleRequestIMU = async () => {
     const ok = await startIMU();
     setImuActive(ok);
@@ -101,8 +99,7 @@ export default function Page() {
     };
   }, []);
 
-  // ── Hit testing — uses CSS pixels for comparison ───────────────────────────
-  // Anchor hit target: 44px radius (large for mobile fingers)
+  // ── Hit testing ────────────────────────────────────────────────────────────
   const hitTestAnchor = useCallback((clientX: number, clientY: number, threshold = 44) => {
     const canvas = canvasRef.current!;
     const rect = canvas.getBoundingClientRect();
@@ -111,7 +108,6 @@ export default function Page() {
     const anchors = getAnchors();
     for (let i = 0; i < anchors.length; i++) {
       const a = anchors[i];
-      // Convert world coords back to CSS pixel space for comparison
       const ax = a.wx / scaleX + rect.left;
       const ay = a.wy / scaleY + rect.top;
       if (Math.hypot(clientX - ax, clientY - ay) < threshold) return i;
@@ -119,14 +115,14 @@ export default function Page() {
     return null;
   }, []);
 
-  // Wire hit target: 24px radius on midpoint
   const hitTestWire = useCallback((clientX: number, clientY: number, threshold = 24) => {
     const canvas = canvasRef.current!;
     const rect = canvas.getBoundingClientRect();
     const scaleX = canvas.width / rect.width;
     const scaleY = canvas.height / rect.height;
     for (const wire of getWires()) {
-      const mid = wire.points[Math.floor(wire.points.length / 2)];
+      const pts = getWireWorldPoints(wire);
+      const mid = pts[Math.floor(pts.length / 2)];
       if (!mid) continue;
       const wx = mid.wx / scaleX + rect.left;
       const wy = mid.wy / scaleY + rect.top;
@@ -189,9 +185,14 @@ export default function Page() {
       return;
     }
 
-    // Tap empty space → start drawing
+    // Tap empty space → start drawing (requires an anchor)
     const { x, y } = toCanvasCoords(e.clientX, e.clientY);
-    startWire(x, y);
+    const started = startWire(x, y);
+    if (!started) {
+      setStatus("Place an anchor first (📍 Anchor mode)");
+      setTimeout(() => setStatus("Ready"), 2500);
+      return;
+    }
     drawingRef.current = true;
   };
 
@@ -310,7 +311,6 @@ export default function Page() {
                 onClick={() => setMode("anchor")}>📍 Anchor</button>
             </div>
             <div style={styles.actionGroup}>
-              {/* IMU button — shown when IMU not yet granted (mainly iOS) */}
               {!imuActive && (
                 <button
                   style={{ ...styles.actionBtn, borderColor: "rgba(255,200,0,0.5)", color: "#FFD60A" }}
