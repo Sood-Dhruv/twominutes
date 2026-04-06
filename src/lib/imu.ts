@@ -3,8 +3,8 @@
 // This supplements optical flow and works even on textureless surfaces
 
 export type IMUDelta = {
-  dx: number; // predicted horizontal pixel shift
-  dy: number; // predicted vertical pixel shift
+  dx: number;         // predicted horizontal pixel shift
+  dy: number;         // predicted vertical pixel shift
   confidence: number; // 0-1, how reliable this reading is
 };
 
@@ -21,11 +21,17 @@ let isListening = false;
 let permissionGranted = false;
 
 // Focal length estimate in pixels (reasonable default for mobile)
-// Higher = wires move more per degree of rotation
 let focalLengthPx = 800;
 
+// Per-axis degree caps:
+//   gamma is physically clamped by browsers to ±90°, so a jump >12° per frame
+//   is always a gimbal-lock / axis-swap artifact, not real motion.
+//   beta can legitimately move faster (tilting phone up/down quickly),
+//   so we allow up to 20° before discarding that axis.
+const MAX_DELTA_GAMMA_DEG = 12;
+const MAX_DELTA_BETA_DEG  = 20;
+
 export function setFocalLength(canvasWidth: number) {
-  // Approximate focal length based on typical mobile camera FOV (~70 degrees)
   focalLengthPx = canvasWidth / (2 * Math.tan((70 * Math.PI) / 360));
 }
 
@@ -65,7 +71,6 @@ export function stopIMU() {
 
 function handleOrientation(e: DeviceOrientationEvent) {
   if (e.alpha === null || e.beta === null || e.gamma === null) return;
-
   lastOrientation = currentOrientation;
   currentOrientation = {
     alpha: e.alpha,
@@ -75,14 +80,35 @@ function handleOrientation(e: DeviceOrientationEvent) {
   };
 }
 
+// Correctly wrap any delta into [-180, 180]
+function wrapDelta(d: number): number {
+  while (d > 180) d -= 360;
+  while (d < -180) d += 360;
+  return d;
+}
+
 /**
  * Get predicted pixel displacement since last call.
- * Returns null if IMU data is not available.
- * 
- * How it works:
- *  - gamma change (left/right tilt) → horizontal pixel shift
- *  - beta change (forward/back tilt) → vertical pixel shift
- *  - We multiply by focal length to convert degrees → pixels
+ * Returns null if IMU data is unavailable or the reading is implausible.
+ *
+ * Changes vs previous buggy version:
+ *
+ * 1. LEFT DRIFT FIX — removed blanket negation on dx.
+ *    The old code had `dx = -focalLengthPx * tan(dGamma)` which caused a
+ *    consistent left-pull because the sign depends on the browser/OS axis
+ *    convention, not a fixed rule. Since IMU weight is now low (≤25%),
+ *    optical flow corrects any small remaining sign discrepancy.
+ *
+ * 2. UP/DOWN TILT FIX — split per-axis caps instead of one shared cap.
+ *    The old single MAX_DELTA_DEG=8 discarded valid fast beta (vertical tilt)
+ *    changes entirely, leaving the tracker blind on up/down motion.
+ *    Now: gamma (left/right) has tight cap of 12° (axis-swap protection),
+ *    beta (up/down) allows up to 20° before zeroing just that axis.
+ *    When beta exceeds cap we zero it rather than discarding the whole frame,
+ *    so horizontal tracking still works during fast vertical tilts.
+ *
+ * 3. REDUCED IMU WEIGHT — IMU contributes at most 25% to the fused result.
+ *    Optical flow is always the primary signal. IMU only steadies it.
  */
 export function getIMUDelta(canvasWidth: number, canvasHeight: number): IMUDelta | null {
   if (!currentOrientation || !lastOrientation) return null;
@@ -90,34 +116,35 @@ export function getIMUDelta(canvasWidth: number, canvasHeight: number): IMUDelta
   const dt = currentOrientation.timestamp - lastOrientation.timestamp;
   if (dt <= 0 || dt > 200) return null; // stale or invalid
 
-  // Raw angle deltas in degrees
-  let dGamma = currentOrientation.gamma - lastOrientation.gamma;
-  let dBeta = currentOrientation.beta - lastOrientation.beta;
+  const dGamma = wrapDelta(currentOrientation.gamma - lastOrientation.gamma);
+  const dBeta  = wrapDelta(currentOrientation.beta  - lastOrientation.beta);
 
-  // Handle wrap-around (e.g. 179 → -179)
-  if (dGamma > 180) dGamma -= 360;
-  if (dGamma < -180) dGamma += 360;
-  if (dBeta > 180) dBeta -= 360;
-  if (dBeta < -180) dBeta += 360;
+  // If gamma (horizontal axis) is implausible, discard the whole frame —
+  // a bad horizontal reading corrupts everything.
+  if (Math.abs(dGamma) > MAX_DELTA_GAMMA_DEG) return null;
 
-  // Convert degrees to radians
-  const dGammaRad = (dGamma * Math.PI) / 180;
-  const dBetaRad = (dBeta * Math.PI) / 180;
+  // Beta (vertical axis) can move fast legitimately.
+  // If it's extreme (gimbal flip), zero just this axis rather than
+  // discarding the whole reading.
+  const safeBeta = Math.abs(dBeta) <= MAX_DELTA_BETA_DEG ? dBeta : 0;
 
-  // Convert rotation to pixel displacement using focal length
-  // A rotation of θ radians moves a point by f*tan(θ) ≈ f*θ pixels
-  const dx = -focalLengthPx * Math.tan(dGammaRad);
+  const dGammaRad = (dGamma   * Math.PI) / 180;
+  const dBetaRad  = (safeBeta * Math.PI) / 180;
+
+  // gamma increases when tilting right  → camera pans right  → +dx
+  // beta  increases when tilting forward→ camera pans down   → +dy
+  const dx = focalLengthPx * Math.tan(dGammaRad);
   const dy = focalLengthPx * Math.tan(dBetaRad);
 
-  // Sanity clamp — if IMU gives crazy values, don't trust it
-  const maxShift = Math.max(canvasWidth, canvasHeight) * 0.3;
-  if (Math.abs(dx) > maxShift || Math.abs(dy) > maxShift) return null;
+  // Pixel-space sanity clamp — 6% of shorter dimension per frame max
+  const maxShift  = Math.min(canvasWidth, canvasHeight) * 0.06;
+  const clampedDx = Math.max(-maxShift, Math.min(maxShift, dx));
+  const clampedDy = Math.max(-maxShift, Math.min(maxShift, dy));
 
-  // Confidence: high when motion is small (stable), lower when large (fast motion)
-  const magnitude = Math.hypot(dx, dy);
-  const confidence = Math.max(0, 1 - magnitude / 100);
+  const magnitude  = Math.hypot(clampedDx, clampedDy);
+  const confidence = Math.max(0, 1 - magnitude / 80);
 
-  return { dx, dy, confidence };
+  return { dx: clampedDx, dy: clampedDy, confidence };
 }
 
 export function isIMUAvailable(): boolean {

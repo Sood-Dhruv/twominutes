@@ -4,7 +4,7 @@ import { useEffect, useRef, useState, useCallback } from "react";
 import { loadCV } from "@/lib/cv";
 import { startCamera, getCameras } from "@/lib/cam";
 import { startVision, resetVisionState } from "@/lib/vision";
-import { addAnchor, getAnchors, setAnchors, setAnchorLabel } from "@/lib/anchors";
+import { addAnchor, getAnchors, setAnchors, setAnchorLabel, clearAnchors } from "@/lib/anchors";
 import {
   startWire, extendWire, endWire, clearWires, undoLastWire,
   getWires, getWireWorldPoints, setWireLabel, setWireColor,
@@ -17,6 +17,19 @@ type UIState = "normal" | "labelWire" | "labelAnchor" | "exportChooseAnchor" | "
 
 const WIRE_COLORS = ["#FF3B30", "#FF9500", "#34C759", "#007AFF", "#AF52DE"];
 
+// ── Camera label formatter ─────────────────────────────────────────────────────
+function formatCameraLabel(label: string, index: number): string {
+  if (!label) return `Camera ${index + 1}`;
+  const l = label.toLowerCase();
+  if (l.includes("front") || l.includes("facetime")) return "Front";
+  if (l.includes("ultra wide") || l.includes("ultrawide")) return "Ultra Wide";
+  if (l.includes("telephoto")) return "Telephoto";
+  if (l.includes("wide") || l.includes("back") || l.includes("rear") || l.includes("environment")) return "Main";
+  if (l.includes("facing back")) return "Main";
+  if (l.includes("facing front")) return "Front";
+  return label.length > 20 ? `Camera ${index + 1}` : label;
+}
+
 export default function Page() {
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -26,7 +39,9 @@ export default function Page() {
   const [camId, setCamId] = useState<string | null>(null);
   const [mode, setMode] = useState<Mode>("wire");
   const [wireCount, setWireCount] = useState(0);
+  const [anchorCount, setAnchorCount] = useState(0);
   const [imuActive, setImuActive] = useState(false);
+  const [noAnchorHint, setNoAnchorHint] = useState(false);
 
   const [uiState, setUiState] = useState<UIState>("normal");
   const [selectedWireId, setSelectedWireId] = useState<string | null>(null);
@@ -48,13 +63,18 @@ export default function Page() {
       try {
         setStatus("Loading OpenCV...");
         await loadCV();
+
         const video = videoRef.current!;
         setStatus("Starting camera...");
-        await startCamera(video);
+        const { deviceId: startedDeviceId } = await startCamera(video);
+
         setStatus("Fetching cameras...");
         const devices = await getCameras();
         setCams(devices);
-        if (devices[0]) setCamId(devices[0].deviceId);
+
+        const matched = devices.find(d => d.deviceId === startedDeviceId);
+        setCamId(matched?.deviceId ?? devices[0]?.deviceId ?? null);
+
         const imuOk = await startIMU();
         setImuActive(imuOk);
         setStatus("Starting AR...");
@@ -86,7 +106,16 @@ export default function Page() {
       setStatus("Ready");
     } catch (err) {
       setStatus("Camera switch failed");
+      setCamId(camId);
     }
+  };
+
+  // ── Clear everything ───────────────────────────────────────────────────────
+  const handleClearAll = () => {
+    clearWires();
+    clearAnchors();
+    setWireCount(0);
+    setAnchorCount(0);
   };
 
   // ── Coordinate helper ──────────────────────────────────────────────────────
@@ -135,12 +164,12 @@ export default function Page() {
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     e.currentTarget.setPointerCapture(e.pointerId);
 
-    // Import re-localization tap
     if (uiState === "importTap") {
       const { x, y } = toCanvasCoords(e.clientX, e.clientY);
       const result = restoreSession(pendingSession, x, y);
       setAnchors(result.anchors);
       setWireCount(getWires().length);
+      setAnchorCount(result.anchors.length);
       setPendingSession(null);
       setUiState("normal");
       setStatus("Session restored!");
@@ -148,7 +177,6 @@ export default function Page() {
       return;
     }
 
-    // Export: tap an anchor to choose it as reference
     if (uiState === "exportChooseAnchor") {
       const anchorIdx = hitTestAnchor(e.clientX, e.clientY);
       if (anchorIdx !== null) {
@@ -161,7 +189,6 @@ export default function Page() {
     if (uiState !== "normal") return;
 
     if (mode === "anchor") {
-      // Tap existing anchor → label it
       const anchorIdx = hitTestAnchor(e.clientX, e.clientY);
       if (anchorIdx !== null) {
         setSelectedAnchorIdx(anchorIdx);
@@ -169,13 +196,13 @@ export default function Page() {
         setUiState("labelAnchor");
         return;
       }
-      // Tap empty space → place new anchor
       const { x, y } = toCanvasCoords(e.clientX, e.clientY);
       addAnchor(x, y);
+      setAnchorCount(c => c + 1);
       return;
     }
 
-    // Wire mode: tap existing wire → label it
+    // Wire mode — tap existing wire to label it
     const wireId = hitTestWire(e.clientX, e.clientY);
     if (wireId) {
       const wire = getWires().find(w => w.id === wireId);
@@ -185,12 +212,12 @@ export default function Page() {
       return;
     }
 
-    // Tap empty space → start drawing (requires an anchor)
+    // Start drawing — requires an anchor to exist first
     const { x, y } = toCanvasCoords(e.clientX, e.clientY);
     const started = startWire(x, y);
     if (!started) {
-      setStatus("Place an anchor first (📍 Anchor mode)");
-      setTimeout(() => setStatus("Ready"), 2500);
+      setNoAnchorHint(true);
+      setTimeout(() => setNoAnchorHint(false), 2500);
       return;
     }
     drawingRef.current = true;
@@ -260,7 +287,7 @@ export default function Page() {
       if (!session) { alert("Invalid session file."); return; }
       setPendingSession(session);
       setUiState("importTap");
-      setStatus(`Tap the reference point on your wall`);
+      setStatus("Tap the reference point on your wall");
     };
     reader.readAsText(file);
     e.target.value = "";
@@ -290,10 +317,15 @@ export default function Page() {
 
       {/* Camera switcher */}
       {cams.length > 1 && uiState === "normal" && (
-        <select style={styles.camSelect} value={camId ?? ""}
-          onChange={e => handleSwitchCamera(e.target.value)}>
+        <select
+          style={styles.camSelect}
+          value={camId ?? ""}
+          onChange={e => handleSwitchCamera(e.target.value)}
+        >
           {cams.map((c, i) => (
-            <option key={c.deviceId} value={c.deviceId}>Camera {i + 1}</option>
+            <option key={c.deviceId} value={c.deviceId}>
+              {formatCameraLabel(c.label, i)}
+            </option>
           ))}
         </select>
       )}
@@ -321,9 +353,10 @@ export default function Page() {
               <button style={styles.actionBtn}
                 onClick={() => { undoLastWire(); setWireCount(c => Math.max(0, c - 1)); }}
                 disabled={wireCount === 0}>↩</button>
+              {/* Trash: clears both wires AND anchors */}
               <button style={styles.actionBtn}
-                onClick={() => { clearWires(); setWireCount(0); }}
-                disabled={wireCount === 0}>🗑</button>
+                onClick={handleClearAll}
+                disabled={wireCount === 0 && anchorCount === 0}>🗑</button>
               <button style={styles.actionBtn} onClick={handleExportStart}
                 disabled={wireCount === 0}>⬆️</button>
               <button style={styles.actionBtn}
@@ -331,9 +364,11 @@ export default function Page() {
             </div>
           </div>
           <div style={styles.hint}>
-            {mode === "wire"
-              ? "Drag to draw • Tap wire midpoint to label"
-              : "Tap to place • Tap anchor to label it"}
+            {noAnchorHint
+              ? "📍 Place an anchor first before drawing wires"
+              : mode === "wire"
+                ? "Drag to draw • Tap wire midpoint to label"
+                : "Tap to place • Tap anchor to label it"}
           </div>
         </>
       )}

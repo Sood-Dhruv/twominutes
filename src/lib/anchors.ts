@@ -5,6 +5,7 @@ export type UserAnchor = {
   wy: number;
   label: string;
   id: string;
+  trackPoints?: { x: number; y: number }[]; // vision.ts stores LK track points here
 };
 
 let userAnchors: UserAnchor[] = [];

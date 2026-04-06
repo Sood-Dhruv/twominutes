@@ -1,9 +1,14 @@
-// cam.ts — safe camera switching with iOS/iPadOS facingMode fix
+// cam.ts — deviceId-first camera management
+// Always uses deviceId for switching — never facingMode for specific cameras.
+// facingMode only used for initial boot before we have deviceIds.
+// Returns the active deviceId so the UI can sync the dropdown.
 
 let currentStream: MediaStream | null = null;
+let activeDeviceId: string | null = null;
 
-// Stores the facingMode detected for each deviceId at enumeration time
-const facingModeMap = new Map<string, "environment" | "user" | "unknown">();
+export function getActiveDeviceId(): string | null {
+  return activeDeviceId;
+}
 
 export async function getCameras(): Promise<MediaDeviceInfo[]> {
   const devices = await navigator.mediaDevices.enumerateDevices();
@@ -17,29 +22,31 @@ export async function getCameras(): Promise<MediaDeviceInfo[]> {
     if (!seen.has(label)) {
       seen.add(label);
       unique.push(cam);
-
-      // Infer facingMode from label
-      const l = label.toLowerCase();
-      if (l.includes("front") || l.includes("facetime") || l.includes("user")) {
-        facingModeMap.set(cam.deviceId, "user");
-      } else if (
-        l.includes("back") || l.includes("rear") ||
-        l.includes("environment") || l.includes("wide") ||
-        l.includes("ultra") || l.includes("telephoto")
-      ) {
-        facingModeMap.set(cam.deviceId, "environment");
-      } else {
-        facingModeMap.set(cam.deviceId, "unknown");
-      }
     }
   }
+
+  // Sort: environment/rear cameras first, front last
+  // This makes Camera 1 = main rear on all devices
+  unique.sort((a, b) => {
+    const aFront = isFrontCamera(a.label);
+    const bFront = isFrontCamera(b.label);
+    if (aFront && !bFront) return 1;
+    if (!aFront && bFront) return -1;
+    return 0;
+  });
+
   return unique;
+}
+
+function isFrontCamera(label: string): boolean {
+  const l = label.toLowerCase();
+  return l.includes("front") || l.includes("facetime") || l.includes("user") || l.includes("facing front");
 }
 
 export async function startCamera(
   video: HTMLVideoElement,
   deviceId?: string
-): Promise<{ width: number; height: number }> {
+): Promise<{ width: number; height: number; deviceId: string }> {
   // Full hard stop of previous stream
   if (currentStream) {
     currentStream.getTracks().forEach(t => t.stop());
@@ -53,14 +60,29 @@ export async function startCamera(
   // Give iOS/iPadOS time to release the hardware
   await new Promise(r => setTimeout(r, 300));
 
-  // Try constraints in order, falling back to simpler ones on failure.
-  // This is the most reliable pattern across iPhone and iPad Safari.
   const constraintCandidates: MediaStreamConstraints[] = [];
 
-  if (!deviceId) {
-    // Boot: try ideal back camera first, then bare video as last resort.
-    // Never use exact here — iPads throw OverconstrainedError with exact
-    // on boot before permission is even granted.
+  if (deviceId) {
+    // Specific camera requested — always use deviceId directly.
+    // Never use facingMode here — it causes iOS to pick the wrong camera
+    // (e.g. ultra wide gets mapped to main rear via facingMode: environment).
+    constraintCandidates.push(
+      {
+        audio: false,
+        video: {
+          deviceId: { exact: deviceId },
+          width: { ideal: 1280 },
+          height: { ideal: 720 },
+        },
+      },
+      {
+        audio: false,
+        video: { deviceId: { exact: deviceId } },
+      }
+    );
+  } else {
+    // Boot — no deviceId yet. Use facingMode to get rear camera,
+    // then we'll read back the actual deviceId from the stream.
     constraintCandidates.push(
       {
         audio: false,
@@ -72,61 +94,13 @@ export async function startCamera(
       },
       {
         audio: false,
-        video: {
-          facingMode: { ideal: "environment" },
-        },
+        video: { facingMode: { ideal: "environment" } },
       },
       {
         audio: false,
-        video: true, // bare — let browser pick any camera
+        video: true, // bare fallback — let browser pick
       }
     );
-  } else {
-    const facing = facingModeMap.get(deviceId);
-
-    if (facing === "environment" || facing === "user") {
-      // On iPhone we know the facingMode — use exact for correct switching,
-      // with ideal as fallback in case exact fails on this specific device.
-      constraintCandidates.push(
-        {
-          audio: false,
-          video: {
-            facingMode: { exact: facing },
-            width: { ideal: 1280 },
-            height: { ideal: 720 },
-          },
-        },
-        {
-          audio: false,
-          video: {
-            facingMode: { ideal: facing },
-            width: { ideal: 1280 },
-            height: { ideal: 720 },
-          },
-        },
-        {
-          audio: false,
-          video: { deviceId: { exact: deviceId } },
-        }
-      );
-    } else {
-      // Unknown facingMode (ultra-wide, telephoto, iPad cameras) —
-      // use deviceId directly with ideal resolution fallback
-      constraintCandidates.push(
-        {
-          audio: false,
-          video: {
-            deviceId: { exact: deviceId },
-            width: { ideal: 1280 },
-            height: { ideal: 720 },
-          },
-        },
-        {
-          audio: false,
-          video: { deviceId: { exact: deviceId } },
-        }
-      );
-    }
   }
 
   let stream: MediaStream | null = null;
@@ -135,7 +109,7 @@ export async function startCamera(
   for (const constraints of constraintCandidates) {
     try {
       stream = await navigator.mediaDevices.getUserMedia(constraints);
-      break; // success
+      break;
     } catch (err) {
       lastErr = err;
       console.warn("Camera constraint failed, trying next:", constraints, err);
@@ -150,14 +124,21 @@ export async function startCamera(
   await new Promise<void>((resolve, reject) => {
     video.onloadedmetadata = () => resolve();
     video.onerror = () => reject(new Error("Video load error"));
-    setTimeout(() => resolve(), 3000); // safety timeout
+    setTimeout(() => resolve(), 3000);
   });
 
-  await video.play().catch(() => {}); // iOS requires explicit play()
+  await video.play().catch(() => {});
+
+  // Read back the actual deviceId from the stream track
+  // This is how we know which camera actually started (critical for boot sync)
+  const track = stream.getVideoTracks()[0];
+  const settings = track?.getSettings();
+  activeDeviceId = settings?.deviceId ?? deviceId ?? null;
 
   return {
     width: video.videoWidth,
     height: video.videoHeight,
+    deviceId: activeDeviceId ?? "",
   };
 }
 
@@ -166,4 +147,5 @@ export function stopCamera() {
     currentStream.getTracks().forEach(t => t.stop());
     currentStream = null;
   }
+  activeDeviceId = null;
 }
