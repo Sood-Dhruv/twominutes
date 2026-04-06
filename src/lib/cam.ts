@@ -2,6 +2,16 @@
 // Always uses deviceId for switching — never facingMode for specific cameras.
 // facingMode only used for initial boot before we have deviceIds.
 // Returns the active deviceId so the UI can sync the dropdown.
+//
+// iPad fixes:
+//  - Extended hardware release delay (600ms vs 300ms) — iPadOS holds the
+//    camera hardware longer before releasing it to a new stream request.
+//  - Robust videoWidth polling — iPad often reports videoWidth=0 for longer
+//    than iPhone; we poll up to 5s instead of timing out at 3s.
+//  - Removed video.load() call — on iPadOS this causes a second pipeline
+//    flush that can deadlock the camera on some models.
+//  - Added explicit width/height constraints to force iPadOS out of its
+//    default low-res "compatibility" mode.
 
 let currentStream: MediaStream | null = null;
 let activeDeviceId: string | null = null;
@@ -26,7 +36,6 @@ export async function getCameras(): Promise<MediaDeviceInfo[]> {
   }
 
   // Sort: environment/rear cameras first, front last
-  // This makes Camera 1 = main rear on all devices
   unique.sort((a, b) => {
     const aFront = isFrontCamera(a.label);
     const bFront = isFrontCamera(b.label);
@@ -53,19 +62,22 @@ export async function startCamera(
     currentStream = null;
   }
 
-  // Detach srcObject BEFORE requesting new stream — critical on iOS/iPadOS
+  // Detach srcObject BEFORE requesting new stream.
+  // NOTE: do NOT call video.load() here — on iPadOS it triggers a second
+  // media pipeline flush that can permanently lock the camera hardware
+  // until the page is reloaded.
   video.srcObject = null;
-  video.load();
 
-  // Give iOS/iPadOS time to release the hardware
-  await new Promise(r => setTimeout(r, 300));
+  // Give iPadOS/iOS time to fully release camera hardware.
+  // iPad needs 600ms; iPhone is fine with 300ms. Using 600ms for both is safe.
+  await new Promise(r => setTimeout(r, 600));
 
   const constraintCandidates: MediaStreamConstraints[] = [];
 
   if (deviceId) {
-    // Specific camera requested — always use deviceId directly.
-    // Never use facingMode here — it causes iOS to pick the wrong camera
-    // (e.g. ultra wide gets mapped to main rear via facingMode: environment).
+    // Specific camera requested — always use deviceId: exact.
+    // Include explicit resolution hints so iPadOS doesn't default to
+    // a tiny 192×144 "compatibility" stream on older iPad models.
     constraintCandidates.push(
       {
         audio: false,
@@ -77,12 +89,21 @@ export async function startCamera(
       },
       {
         audio: false,
+        video: {
+          deviceId: { exact: deviceId },
+          width: { ideal: 640 },
+          height: { ideal: 480 },
+        },
+      },
+      {
+        audio: false,
         video: { deviceId: { exact: deviceId } },
       }
     );
   } else {
     // Boot — no deviceId yet. Use facingMode to get rear camera,
-    // then we'll read back the actual deviceId from the stream.
+    // then read back the actual deviceId from the stream.
+    // On iPad the rear camera is "environment" just like iPhone.
     constraintCandidates.push(
       {
         audio: false,
@@ -90,6 +111,14 @@ export async function startCamera(
           facingMode: { ideal: "environment" },
           width: { ideal: 1280 },
           height: { ideal: 720 },
+        },
+      },
+      {
+        audio: false,
+        video: {
+          facingMode: { ideal: "environment" },
+          width: { ideal: 640 },
+          height: { ideal: 480 },
         },
       },
       {
@@ -121,16 +150,37 @@ export async function startCamera(
   currentStream = stream;
   video.srcObject = stream;
 
-  await new Promise<void>((resolve, reject) => {
-    video.onloadedmetadata = () => resolve();
-    video.onerror = () => reject(new Error("Video load error"));
-    setTimeout(() => resolve(), 3000);
+  // Wait for metadata — iPad can take much longer than iPhone.
+  // We use a polling approach instead of just onloadedmetadata + timeout,
+  // because on some iPad models the event fires before videoWidth is set.
+  await new Promise<void>((resolve) => {
+    const onMeta = () => {
+      video.removeEventListener("loadedmetadata", onMeta);
+      resolve();
+    };
+    video.addEventListener("loadedmetadata", onMeta);
+    // Hard timeout fallback at 5s (iPad on cold boot can be slow)
+    setTimeout(resolve, 5000);
   });
+
+  // Extra poll for videoWidth — iPad sometimes reports 0 even after
+  // loadedmetadata fires. Poll every 100ms for up to 3s.
+  if (video.videoWidth === 0) {
+    await new Promise<void>((resolve) => {
+      let attempts = 0;
+      const poll = setInterval(() => {
+        attempts++;
+        if (video.videoWidth > 0 || attempts >= 30) {
+          clearInterval(poll);
+          resolve();
+        }
+      }, 100);
+    });
+  }
 
   await video.play().catch(() => {});
 
   // Read back the actual deviceId from the stream track
-  // This is how we know which camera actually started (critical for boot sync)
   const track = stream.getVideoTracks()[0];
   const settings = track?.getSettings();
   activeDeviceId = settings?.deviceId ?? deviceId ?? null;

@@ -17,7 +17,6 @@ type UIState = "normal" | "labelWire" | "labelAnchor" | "exportChooseAnchor" | "
 
 const WIRE_COLORS = ["#FF3B30", "#FF9500", "#34C759", "#007AFF", "#AF52DE"];
 
-// ── Camera label formatter ─────────────────────────────────────────────────────
 function formatCameraLabel(label: string, index: number): string {
   if (!label) return `Camera ${index + 1}`;
   const l = label.toLowerCase();
@@ -75,8 +74,12 @@ export default function Page() {
         const matched = devices.find(d => d.deviceId === startedDeviceId);
         setCamId(matched?.deviceId ?? devices[0]?.deviceId ?? null);
 
+        // On iPad, IMU permission must come from a user gesture.
+        // We attempt it here (works on Android + iPhone), but on iPad
+        // it will silently return false — user can tap the IMU button manually.
         const imuOk = await startIMU();
         setImuActive(imuOk);
+
         setStatus("Starting AR...");
         startVision(video, canvasRef.current!);
         setStatus("Ready");
@@ -96,6 +99,7 @@ export default function Page() {
 
   const handleSwitchCamera = async (id: string) => {
     if (id === camId) return;
+    const prevId = camId;
     setCamId(id);
     setStatus("Switching camera...");
     try {
@@ -106,11 +110,10 @@ export default function Page() {
       setStatus("Ready");
     } catch (err) {
       setStatus("Camera switch failed");
-      setCamId(camId);
+      setCamId(prevId);
     }
   };
 
-  // ── Clear everything ───────────────────────────────────────────────────────
   const handleClearAll = () => {
     clearWires();
     clearAnchors();
@@ -202,7 +205,6 @@ export default function Page() {
       return;
     }
 
-    // Wire mode — tap existing wire to label it
     const wireId = hitTestWire(e.clientX, e.clientY);
     if (wireId) {
       const wire = getWires().find(w => w.id === wireId);
@@ -212,7 +214,6 @@ export default function Page() {
       return;
     }
 
-    // Start drawing — requires an anchor to exist first
     const { x, y } = toCanvasCoords(e.clientX, e.clientY);
     const started = startWire(x, y);
     if (!started) {
@@ -246,7 +247,7 @@ export default function Page() {
   // ── Export ─────────────────────────────────────────────────────────────────
   const handleExportStart = () => {
     if (getAnchors().length === 0) {
-      alert("Place at least one labeled anchor on a fixed landmark (e.g. AC plug) before exporting.");
+      alert("Place at least one labeled anchor on a fixed landmark before exporting.");
       return;
     }
     if (getWires().length === 0) {
@@ -293,6 +294,12 @@ export default function Page() {
     e.target.value = "";
   };
 
+  const hintText = noAnchorHint
+    ? "📍 Place an anchor first before drawing wires"
+    : mode === "wire"
+      ? "Drag to draw • Tap wire midpoint to label"
+      : "Tap to place • Tap anchor to label it";
+
   return (
     <main style={styles.root}>
       {/* Status bar */}
@@ -330,9 +337,12 @@ export default function Page() {
         </select>
       )}
 
-      {/* ── Main toolbar ── */}
+      {/* ── Main toolbar — hint lives INSIDE so it never overlaps buttons ── */}
       {uiState === "normal" && (
-        <>
+        <div style={styles.toolbarWrapper}>
+          {/* Hint text sits above the button rows, inside the same container */}
+          <div style={styles.hint}>{hintText}</div>
+
           <div style={styles.toolbar}>
             <div style={styles.modeGroup}>
               <button
@@ -353,8 +363,8 @@ export default function Page() {
               <button style={styles.actionBtn}
                 onClick={() => { undoLastWire(); setWireCount(c => Math.max(0, c - 1)); }}
                 disabled={wireCount === 0}>↩</button>
-              {/* Trash: clears both wires AND anchors */}
-              <button style={styles.actionBtn}
+              <button
+                style={styles.actionBtn}
                 onClick={handleClearAll}
                 disabled={wireCount === 0 && anchorCount === 0}>🗑</button>
               <button style={styles.actionBtn} onClick={handleExportStart}
@@ -363,14 +373,7 @@ export default function Page() {
                 onClick={() => fileInputRef.current?.click()}>⬇️</button>
             </div>
           </div>
-          <div style={styles.hint}>
-            {noAnchorHint
-              ? "📍 Place an anchor first before drawing wires"
-              : mode === "wire"
-                ? "Drag to draw • Tap wire midpoint to label"
-                : "Tap to place • Tap anchor to label it"}
-          </div>
-        </>
+        </div>
       )}
 
       {/* ── Label wire modal ── */}
@@ -479,29 +482,139 @@ export default function Page() {
 }
 
 const styles: Record<string, React.CSSProperties> = {
-  root: { position: "fixed", inset: 0, background: "black", userSelect: "none", WebkitUserSelect: "none" },
-  video: { position: "absolute", inset: 0, width: "100%", height: "100%", objectFit: "cover" },
-  canvas: { position: "absolute", inset: 0, width: "100%", height: "100%", background: "transparent", touchAction: "none" },
-  status: { position: "absolute", top: 12, left: 12, color: "lime", fontFamily: "monospace", fontSize: 12, zIndex: 20, background: "rgba(0,0,0,0.4)", padding: "2px 8px", borderRadius: 4, display: "flex", alignItems: "center", gap: 8 },
-  imuBadge: { fontSize: 11, color: "#FFD60A", background: "rgba(255,214,10,0.15)", padding: "1px 6px", borderRadius: 4, border: "1px solid rgba(255,214,10,0.3)" },
-  camSelect: { position: "absolute", top: 12, right: 12, zIndex: 20, background: "rgba(0,0,0,0.6)", color: "white", border: "1px solid rgba(255,255,255,0.3)", borderRadius: 6, padding: "4px 8px", fontSize: 13 },
-  toolbar: { position: "absolute", bottom: 32, left: "50%", transform: "translateX(-50%)", display: "flex", gap: 10, alignItems: "center", zIndex: 20, background: "rgba(0,0,0,0.55)", backdropFilter: "blur(8px)", borderRadius: 16, padding: "10px 16px", border: "1px solid rgba(255,255,255,0.15)", flexWrap: "wrap", justifyContent: "center", maxWidth: "95vw" },
+  root: {
+    position: "fixed", inset: 0, background: "black",
+    userSelect: "none", WebkitUserSelect: "none",
+  },
+  video: {
+    position: "absolute", inset: 0, width: "100%", height: "100%", objectFit: "cover",
+  },
+  canvas: {
+    position: "absolute", inset: 0, width: "100%", height: "100%",
+    background: "transparent", touchAction: "none",
+  },
+  status: {
+    position: "absolute", top: 12, left: 12, color: "lime",
+    fontFamily: "monospace", fontSize: 12, zIndex: 20,
+    background: "rgba(0,0,0,0.4)", padding: "2px 8px", borderRadius: 4,
+    display: "flex", alignItems: "center", gap: 8,
+  },
+  imuBadge: {
+    fontSize: 11, color: "#FFD60A", background: "rgba(255,214,10,0.15)",
+    padding: "1px 6px", borderRadius: 4, border: "1px solid rgba(255,214,10,0.3)",
+  },
+  camSelect: {
+    position: "absolute", top: 12, right: 12, zIndex: 20,
+    background: "rgba(0,0,0,0.6)", color: "white",
+    border: "1px solid rgba(255,255,255,0.3)", borderRadius: 6,
+    padding: "4px 8px", fontSize: 13,
+  },
+
+  // ── Toolbar wrapper: anchors the whole bottom UI block ──────────────────
+  // Using a column flex container so hint always sits above the buttons,
+  // regardless of screen size. This prevents hint from ever floating over buttons.
+  toolbarWrapper: {
+    position: "absolute",
+    bottom: 24,
+    left: "50%",
+    transform: "translateX(-50%)",
+    zIndex: 20,
+    display: "flex",
+    flexDirection: "column",
+    alignItems: "center",
+    gap: 6,
+    maxWidth: "95vw",
+    width: "max-content",
+  },
+
+  // Hint is now inside the wrapper, never independently floating
+  hint: {
+    color: "rgba(255,255,255,0.55)",
+    fontSize: 12,
+    fontFamily: "system-ui, sans-serif",
+    pointerEvents: "none",
+    whiteSpace: "nowrap",
+    textAlign: "center",
+    background: "rgba(0,0,0,0.35)",
+    padding: "3px 10px",
+    borderRadius: 6,
+  },
+
+  toolbar: {
+    display: "flex",
+    gap: 10,
+    alignItems: "center",
+    background: "rgba(0,0,0,0.55)",
+    backdropFilter: "blur(8px)",
+    borderRadius: 16,
+    padding: "10px 16px",
+    border: "1px solid rgba(255,255,255,0.15)",
+    flexWrap: "wrap",
+    justifyContent: "center",
+  },
   modeGroup: { display: "flex", gap: 6 },
-  modeBtn: { background: "rgba(255,255,255,0.1)", color: "rgba(255,255,255,0.7)", border: "1px solid rgba(255,255,255,0.2)", borderRadius: 10, padding: "10px 16px", fontSize: 15, cursor: "pointer", fontFamily: "system-ui, sans-serif" },
-  modeBtnActive: { background: "rgba(0,150,255,0.4)", color: "white", border: "1px solid rgba(0,150,255,0.7)" },
-  actionGroup: { display: "flex", gap: 6, borderLeft: "1px solid rgba(255,255,255,0.15)", paddingLeft: 10 },
-  actionBtn: { background: "rgba(255,255,255,0.08)", color: "rgba(255,255,255,0.7)", border: "1px solid rgba(255,255,255,0.15)", borderRadius: 10, padding: "10px 14px", fontSize: 15, cursor: "pointer", fontFamily: "system-ui, sans-serif" },
-  hint: { position: "absolute", bottom: 110, left: "50%", transform: "translateX(-50%)", color: "rgba(255,255,255,0.5)", fontSize: 12, fontFamily: "system-ui, sans-serif", zIndex: 20, pointerEvents: "none", whiteSpace: "nowrap" },
-  modal: { position: "absolute", inset: 0, zIndex: 50, display: "flex", alignItems: "center", justifyContent: "center", background: "rgba(0,0,0,0.65)", backdropFilter: "blur(6px)" },
-  modalBox: { background: "#1c1c1e", border: "1px solid rgba(255,255,255,0.15)", borderRadius: 18, padding: 24, width: 320, maxWidth: "92vw", display: "flex", flexDirection: "column", gap: 14 },
+  modeBtn: {
+    background: "rgba(255,255,255,0.1)", color: "rgba(255,255,255,0.7)",
+    border: "1px solid rgba(255,255,255,0.2)", borderRadius: 10,
+    padding: "10px 16px", fontSize: 15, cursor: "pointer",
+    fontFamily: "system-ui, sans-serif",
+  },
+  modeBtnActive: {
+    background: "rgba(0,150,255,0.4)", color: "white",
+    border: "1px solid rgba(0,150,255,0.7)",
+  },
+  actionGroup: {
+    display: "flex", gap: 6,
+    borderLeft: "1px solid rgba(255,255,255,0.15)", paddingLeft: 10,
+  },
+  actionBtn: {
+    background: "rgba(255,255,255,0.08)", color: "rgba(255,255,255,0.7)",
+    border: "1px solid rgba(255,255,255,0.15)", borderRadius: 10,
+    padding: "10px 14px", fontSize: 15, cursor: "pointer",
+    fontFamily: "system-ui, sans-serif",
+  },
+  modal: {
+    position: "absolute", inset: 0, zIndex: 50,
+    display: "flex", alignItems: "center", justifyContent: "center",
+    background: "rgba(0,0,0,0.65)", backdropFilter: "blur(6px)",
+  },
+  modalBox: {
+    background: "#1c1c1e", border: "1px solid rgba(255,255,255,0.15)",
+    borderRadius: 18, padding: 24, width: 320, maxWidth: "92vw",
+    display: "flex", flexDirection: "column", gap: 14,
+  },
   modalTitle: { color: "white", fontFamily: "system-ui, sans-serif", fontSize: 17, fontWeight: 600 },
   modalSub: { color: "rgba(255,255,255,0.45)", fontFamily: "system-ui, sans-serif", fontSize: 13 },
-  modalInput: { background: "rgba(255,255,255,0.08)", border: "1px solid rgba(255,255,255,0.2)", borderRadius: 10, padding: "12px 14px", color: "white", fontFamily: "system-ui, sans-serif", fontSize: 15, outline: "none" },
+  modalInput: {
+    background: "rgba(255,255,255,0.08)", border: "1px solid rgba(255,255,255,0.2)",
+    borderRadius: 10, padding: "12px 14px", color: "white",
+    fontFamily: "system-ui, sans-serif", fontSize: 15, outline: "none",
+  },
   modalBtns: { display: "flex", gap: 10 },
-  modalBtn: { flex: 1, background: "rgba(0,150,255,0.4)", color: "white", border: "1px solid rgba(0,150,255,0.6)", borderRadius: 12, padding: "12px", fontSize: 15, cursor: "pointer", fontFamily: "system-ui, sans-serif" },
-  modalBtnSecondary: { background: "rgba(255,255,255,0.08)", border: "1px solid rgba(255,255,255,0.15)", color: "rgba(255,255,255,0.7)" },
+  modalBtn: {
+    flex: 1, background: "rgba(0,150,255,0.4)", color: "white",
+    border: "1px solid rgba(0,150,255,0.6)", borderRadius: 12,
+    padding: "12px", fontSize: 15, cursor: "pointer",
+    fontFamily: "system-ui, sans-serif",
+  },
+  modalBtnSecondary: {
+    background: "rgba(255,255,255,0.08)", border: "1px solid rgba(255,255,255,0.15)",
+    color: "rgba(255,255,255,0.7)",
+  },
   colorRow: { display: "flex", gap: 12, flexWrap: "wrap" },
   colorSwatch: { width: 34, height: 34, borderRadius: "50%", cursor: "pointer" },
-  topBanner: { position: "absolute", top: 0, left: 0, right: 0, zIndex: 30, background: "rgba(0,0,0,0.8)", backdropFilter: "blur(8px)", padding: "16px", display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, color: "rgba(255,255,255,0.85)", fontFamily: "system-ui, sans-serif", fontSize: 14, borderBottom: "1px solid rgba(255,255,255,0.12)" },
-  bannerBtn: { background: "rgba(255,255,255,0.1)", color: "white", border: "1px solid rgba(255,255,255,0.2)", borderRadius: 8, padding: "8px 16px", fontSize: 14, cursor: "pointer", fontFamily: "system-ui, sans-serif", whiteSpace: "nowrap" },
+  topBanner: {
+    position: "absolute", top: 0, left: 0, right: 0, zIndex: 30,
+    background: "rgba(0,0,0,0.8)", backdropFilter: "blur(8px)",
+    padding: "16px", display: "flex", alignItems: "center",
+    justifyContent: "space-between", gap: 12,
+    color: "rgba(255,255,255,0.85)", fontFamily: "system-ui, sans-serif",
+    fontSize: 14, borderBottom: "1px solid rgba(255,255,255,0.12)",
+  },
+  bannerBtn: {
+    background: "rgba(255,255,255,0.1)", color: "white",
+    border: "1px solid rgba(255,255,255,0.2)", borderRadius: 8,
+    padding: "8px 16px", fontSize: 14, cursor: "pointer",
+    fontFamily: "system-ui, sans-serif", whiteSpace: "nowrap",
+  },
 };

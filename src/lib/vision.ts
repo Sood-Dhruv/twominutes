@@ -13,17 +13,13 @@ let currentLoopId = 0;
 let frameCount = 0;
 
 const IMU_FAST_THRESHOLD = 6;
-const LK_WIN    = 21;   // larger window → more robust to fast tilt
-const LK_LEVELS = 3;    // more pyramid levels → handles faster motion
-const MAX_DISP  = 60;   // allow larger per-frame displacements
+const LK_WIN    = 21;
+const LK_LEVELS = 3;
+const MAX_DISP  = 60;
 
-// How many corners we want around each anchor at all times
-const TARGET_TRACK_POINTS = 12;
-// Initial search radius when anchor is first placed — wide so we grab
-// corners in ALL directions, not just whatever is directly under the tap
+const TARGET_TRACK_POINTS  = 12;
 const INITIAL_LATCH_RADIUS = 120;
-// Ongoing re-latch radius — slightly smaller but still omnidirectional
-const RELATCH_RADIUS = 80;
+const RELATCH_RADIUS       = 80;
 
 export function resetVisionState() {
   currentLoopId++;
@@ -42,9 +38,13 @@ export function startVision(video: HTMLVideoElement, canvas: HTMLCanvasElement) 
   const myLoopId = currentLoopId;
 
   const ctx = canvas.getContext("2d")!;
-  canvas.width  = video.videoWidth;
-  canvas.height = video.videoHeight;
-  setFocalLength(canvas.width);
+
+  // iPad fix: video.videoWidth may still be 0 when startVision is called.
+  // We defer canvas sizing into the loop so the first valid frame sets it.
+  // Initialize to 1x1 to avoid zero-size canvas errors in the meantime.
+  canvas.width  = video.videoWidth  || 1;
+  canvas.height = video.videoHeight || 1;
+  if (video.videoWidth > 0) setFocalLength(canvas.width);
 
   const temp  = document.createElement("canvas");
   temp.width  = canvas.width;
@@ -53,8 +53,16 @@ export function startVision(video: HTMLVideoElement, canvas: HTMLCanvasElement) 
 
   function loop() {
     if (currentLoopId !== myLoopId) return;
-    if (video.readyState < 2 || video.videoWidth === 0) { requestAnimationFrame(loop); return; }
 
+    // Wait until video is truly delivering frames with valid dimensions.
+    // On iPad this can take a couple of extra animation frames after
+    // startCamera() resolves.
+    if (video.readyState < 2 || video.videoWidth === 0 || video.videoHeight === 0) {
+      requestAnimationFrame(loop);
+      return;
+    }
+
+    // Sync canvas size to video whenever it changes (rotation, camera switch)
     if (canvas.width !== video.videoWidth || canvas.height !== video.videoHeight) {
       canvas.width  = video.videoWidth;
       canvas.height = video.videoHeight;
@@ -93,8 +101,7 @@ export function startVision(video: HTMLVideoElement, canvas: HTMLCanvasElement) 
       const currGray = new cv.Mat();
       cv.cvtColor(src, currGray, cv.COLOR_RGBA2GRAY);
 
-      // Detect corners — use higher maxCorners so anchors in all parts of
-      // the frame have a good pool to pick from
+      // Detect corners — higher maxCorners so all anchors have a good pool
       const newCorners = new cv.Mat();
       cv.goodFeaturesToTrack(currGray, newCorners, 300, 0.005, 5);
       const oldCorners = (window as any).__arCorners;
@@ -108,8 +115,7 @@ export function startVision(video: HTMLVideoElement, canvas: HTMLCanvasElement) 
         if (g) { globalDx = g.dx; globalDy = g.dy; globalValid = true; }
       }
 
-      // Fuse global flow with IMU — IMU weight capped low so optical flow
-      // stays the primary signal and doesn't accumulate IMU drift
+      // Fuse global flow with IMU — low IMU weight, optical flow leads
       let finalDx = 0, finalDy = 0;
       if (imu && globalValid) {
         const imuW = Math.min(0.25, 0.05 + (1 - imu.confidence) * 0.20);
@@ -118,55 +124,40 @@ export function startVision(video: HTMLVideoElement, canvas: HTMLCanvasElement) 
       } else if (globalValid) {
         finalDx = globalDx; finalDy = globalDy;
       } else if (imu) {
-        finalDx = imu.dx * 0.5; finalDy = imu.dy * 0.5; // half-weight IMU-only
+        finalDx = imu.dx * 0.5; finalDy = imu.dy * 0.5;
       }
 
       // ── Per-anchor tracking ────────────────────────────────────────────
       if (prevGray && prevGray.cols === currGray.cols) {
-        const anchors = getAnchors();
-
-        for (const a of anchors) {
-          // KEY FIX: always try to top-up track points to TARGET_TRACK_POINTS.
-          // Previously we only re-latched when count < 3, which meant the
-          // initial direction bias persisted forever. Now we keep refreshing
-          // with new corners from all directions every frame.
+        for (const a of getAnchors()) {
+          // Top up track points every frame so direction bias never builds up.
+          // Use a wide initial radius on first placement to grab corners in
+          // all directions, then a normal radius for ongoing top-ups.
           if (!a.trackPoints || a.trackPoints.length < TARGET_TRACK_POINTS) {
             const radius = (!a.trackPoints || a.trackPoints.length === 0)
-              ? INITIAL_LATCH_RADIUS   // first time: cast wide net
-              : RELATCH_RADIUS;        // top-up: normal radius
+              ? INITIAL_LATCH_RADIUS
+              : RELATCH_RADIUS;
             const fresh = pickNearbyCorners(
-              newCorners,
-              [{ wx: a.wx, wy: a.wy }],
-              radius,
-              TARGET_TRACK_POINTS
+              newCorners, [{ wx: a.wx, wy: a.wy }], radius, TARGET_TRACK_POINTS
             );
-            // Merge existing surviving points with fresh ones, deduplicate
-            const existing = a.trackPoints ?? [];
-            a.trackPoints = mergeTrackPoints(existing, fresh, TARGET_TRACK_POINTS);
+            a.trackPoints = mergeTrackPoints(a.trackPoints ?? [], fresh, TARGET_TRACK_POINTS);
           }
 
-          const nearby = a.trackPoints;
-
-          if (nearby.length >= 3) {
-            const local = computeFlow(cv, prevGray, currGray, nearby, LK_WIN, LK_LEVELS);
+          if (a.trackPoints.length >= 3) {
+            const local = computeFlow(cv, prevGray, currGray, a.trackPoints, LK_WIN, LK_LEVELS);
             if (local && local.count >= 2) {
-              // Low IMU weight — optical flow leads, IMU only steadies it
               const imuW = imu ? Math.min(0.25, 0.05 + (1 - imu.confidence) * 0.20) : 0;
               const dx = imu ? local.dx * (1 - imuW) + imu.dx * imuW : local.dx;
               const dy = imu ? local.dy * (1 - imuW) + imu.dy * imuW : local.dy;
               a.wx += dx;
               a.wy += dy;
-              // Keep the surviving tracked points for next frame,
-              // then top-up next iteration if count fell
               a.trackPoints = local.nextPoints;
             } else {
-              // Flow failed — fall back to global
               a.wx += finalDx;
               a.wy += finalDy;
-              a.trackPoints = []; // force full re-latch next frame
+              a.trackPoints = [];
             }
           } else {
-            // Not enough points — use global and re-latch next frame
             a.wx += finalDx;
             a.wy += finalDy;
             a.trackPoints = [];
@@ -260,11 +251,6 @@ function computeFlow(
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
-
-/**
- * Pick corners within radius of any of the given points.
- * Does NOT expand radius on failure — caller decides whether to retry.
- */
 function pickNearbyCorners(
   corners: any,
   pts: { wx: number; wy: number }[],
@@ -285,10 +271,6 @@ function pickNearbyCorners(
   return result;
 }
 
-/**
- * Merge existing track points with fresh ones, avoiding duplicates,
- * capped at maxCount.
- */
 function mergeTrackPoints(
   existing: { x: number; y: number }[],
   fresh: { x: number; y: number }[],
@@ -297,7 +279,6 @@ function mergeTrackPoints(
   const merged = [...existing];
   for (const f of fresh) {
     if (merged.length >= maxCount) break;
-    // Skip if too close to an existing point (dedup within 8px)
     const tooClose = merged.some(e => Math.hypot(e.x - f.x, e.y - f.y) < 8);
     if (!tooClose) merged.push(f);
   }
