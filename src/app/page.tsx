@@ -31,8 +31,9 @@ function formatCameraLabel(label: string, index: number): string {
 }
 
 export default function Page() {
-  const videoRef = useRef<HTMLVideoElement>(null);
-  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const videoRef        = useRef<HTMLVideoElement>(null);
+  const computeVideoRef = useRef<HTMLVideoElement>(null); // hidden low-res feed for OpenCV
+  const canvasRef       = useRef<HTMLCanvasElement>(null);
 
   // ── Onboarding gate ────────────────────────────────────────────────────────
   const [showOnboarding, setShowOnboarding] = useState(false);
@@ -67,11 +68,11 @@ export default function Page() {
   const [pendingSession, setPendingSession] = useState<any>(null);
   const [exportAnchorIdx, setExportAnchorIdx] = useState<number | null>(null);
 
-  const startedRef = useRef(false);
-  const drawingRef = useRef(false);
+  const startedRef  = useRef(false);
+  const drawingRef  = useRef(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  // ── Boot (only after onboarding is done) ──────────────────────────────────
+  // ── Boot ───────────────────────────────────────────────────────────────────
   useEffect(() => {
     if (!onboardingChecked || showOnboarding) return;
 
@@ -82,9 +83,11 @@ export default function Page() {
         setStatus("Loading OpenCV...");
         await loadCV();
 
-        const video = videoRef.current!;
+        const video        = videoRef.current!;
+        const computeVideo = computeVideoRef.current!;
+
         setStatus("Starting camera...");
-        const { deviceId: startedDeviceId } = await startCamera(video);
+        const { deviceId: startedDeviceId } = await startCamera(video, computeVideo);
 
         setStatus("Fetching cameras...");
         const devices = await getCameras();
@@ -97,7 +100,7 @@ export default function Page() {
         setImuActive(imuOk);
 
         setStatus("Starting AR...");
-        startVision(video, canvasRef.current!);
+        startVision(video, canvasRef.current!, computeVideo);
         setStatus("Ready");
       } catch (err) {
         console.error(err);
@@ -107,10 +110,8 @@ export default function Page() {
     boot();
   }, [onboardingChecked, showOnboarding]);
 
-  // ── Show nothing until we've checked localStorage ─────────────────────────
   if (!onboardingChecked) return null;
 
-  // ── Show onboarding overlay if needed ─────────────────────────────────────
   if (showOnboarding) {
     return (
       <main style={{
@@ -137,9 +138,10 @@ export default function Page() {
     setStatus("Switching camera...");
     try {
       resetVisionState();
-      const video = videoRef.current!;
-      await startCamera(video, id);
-      startVision(video, canvasRef.current!);
+      const video        = videoRef.current!;
+      const computeVideo = computeVideoRef.current!;
+      await startCamera(video, computeVideo, id);
+      startVision(video, canvasRef.current!, computeVideo);
       setStatus("Ready");
     } catch (err) {
       setStatus("Camera switch failed");
@@ -328,9 +330,16 @@ export default function Page() {
       ? "Drag to draw • Tap wire midpoint to label"
       : "Tap to place • Tap anchor to label it";
 
-  // ── AR UI ──────────────────────────────────────────────────────────────────
+  // ── Render ─────────────────────────────────────────────────────────────────
   return (
     <main style={styles.root}>
+      {/* Hidden compute video — low-res, off-screen, used only by OpenCV */}
+      <video
+        ref={computeVideoRef}
+        autoPlay playsInline muted
+        style={{ position: "absolute", width: 1, height: 1, opacity: 0, pointerEvents: "none" }}
+      />
+
       <div style={styles.status}>
         {status}
         {imuActive && <span style={styles.imuBadge}>📡 IMU</span>}

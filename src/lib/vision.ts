@@ -1,6 +1,16 @@
 // vision.ts — anchor-relative architecture
 // Wires track automatically by following their owner anchor.
 // This file only needs to track ANCHORS — wires follow for free.
+//
+// Dual-canvas update:
+//   - computeVideo/computeCanvas: low-res (max 480p) — fed to OpenCV
+//   - displayCanvas: full native resolution — drawn to for the AR overlay
+//   - All OpenCV work (optical flow, edge detection, corner detection) runs
+//     on computeCanvas at low res. Results are scaled up to display-space
+//     before being applied to anchor world coordinates (which live in
+//     display-space pixels).
+//   - The scale factor (displayW / computeW) is recomputed whenever either
+//     canvas size changes, so camera switches stay correct.
 
 import { getAnchors, applyWorldShift as shiftAnchors } from "./anchors";
 import { getWires, getActiveWire, getWireWorldPoints } from "./wires";
@@ -12,14 +22,18 @@ let prevGray: any = null;
 let currentLoopId = 0;
 let frameCount = 0;
 
-const IMU_FAST_THRESHOLD = 6;
+const IMU_FAST_THRESHOLD = 4; // tighter than before — less IMU-driven drift
 const LK_WIN    = 21;
 const LK_LEVELS = 3;
-const MAX_DISP  = 60;
+const MAX_DISP  = 60; // in compute-space pixels
 
 const TARGET_TRACK_POINTS  = 12;
 const INITIAL_LATCH_RADIUS = 120;
 const RELATCH_RADIUS       = 80;
+
+// Ratio of display pixels per compute pixel — updated on each frame
+let displayToCompute = 1; // compute / display
+let computeToDisplay = 1; // display / compute
 
 export function resetVisionState() {
   currentLoopId++;
@@ -30,65 +44,88 @@ export function resetVisionState() {
   if (c) { try { c.delete(); } catch (_) {} (window as any).__arCorners = null; }
 }
 
-export function startVision(video: HTMLVideoElement, canvas: HTMLCanvasElement) {
+export function startVision(
+  displayVideo: HTMLVideoElement,
+  displayCanvas: HTMLCanvasElement,
+  computeVideo: HTMLVideoElement,
+) {
   const cv = (window as any).cv;
   if (!cv) return;
 
   resetVisionState();
   const myLoopId = currentLoopId;
 
-  const ctx = canvas.getContext("2d")!;
+  const displayCtx = displayCanvas.getContext("2d")!;
 
-  // iPad fix: video.videoWidth may still be 0 when startVision is called.
-  // We defer canvas sizing into the loop so the first valid frame sets it.
-  // Initialize to 1x1 to avoid zero-size canvas errors in the meantime.
-  canvas.width  = video.videoWidth  || 1;
-  canvas.height = video.videoHeight || 1;
-  if (video.videoWidth > 0) setFocalLength(canvas.width);
+  // Offscreen canvas for OpenCV — sized to compute video
+  const computeCanvas = document.createElement("canvas");
+  computeCanvas.width  = computeVideo.videoWidth  || 1;
+  computeCanvas.height = computeVideo.videoHeight || 1;
+  const computeCtx = computeCanvas.getContext("2d")!;
 
-  const temp  = document.createElement("canvas");
-  temp.width  = canvas.width;
-  temp.height = canvas.height;
-  const tctx  = temp.getContext("2d")!;
+  // Display canvas sized to display video
+  displayCanvas.width  = displayVideo.videoWidth  || 1;
+  displayCanvas.height = displayVideo.videoHeight || 1;
+  if (displayVideo.videoWidth > 0) setFocalLength(displayCanvas.width);
+
+  function updateScaleFactors() {
+    const dW = displayCanvas.width;
+    const cW = computeCanvas.width;
+    computeToDisplay = cW > 0 ? dW / cW : 1;
+    displayToCompute = dW > 0 ? cW / dW : 1;
+  }
+  updateScaleFactors();
 
   function loop() {
     if (currentLoopId !== myLoopId) return;
 
-    // Wait until video is truly delivering frames with valid dimensions.
-    // On iPad this can take a couple of extra animation frames after
-    // startCamera() resolves.
-    if (video.readyState < 2 || video.videoWidth === 0 || video.videoHeight === 0) {
+    // Wait until both videos are delivering valid frames
+    if (
+      displayVideo.readyState < 2 || displayVideo.videoWidth === 0 ||
+      computeVideo.readyState < 2 || computeVideo.videoWidth === 0
+    ) {
       requestAnimationFrame(loop);
       return;
     }
 
-    // Sync canvas size to video whenever it changes (rotation, camera switch)
-    if (canvas.width !== video.videoWidth || canvas.height !== video.videoHeight) {
-      canvas.width  = video.videoWidth;
-      canvas.height = video.videoHeight;
-      temp.width    = canvas.width;
-      temp.height   = canvas.height;
-      setFocalLength(canvas.width);
+    // Sync canvas sizes to video if they change (rotation, camera switch)
+    if (
+      displayCanvas.width  !== displayVideo.videoWidth ||
+      displayCanvas.height !== displayVideo.videoHeight
+    ) {
+      displayCanvas.width  = displayVideo.videoWidth;
+      displayCanvas.height = displayVideo.videoHeight;
+      setFocalLength(displayCanvas.width);
+    }
+    if (
+      computeCanvas.width  !== computeVideo.videoWidth ||
+      computeCanvas.height !== computeVideo.videoHeight
+    ) {
+      computeCanvas.width  = computeVideo.videoWidth;
+      computeCanvas.height = computeVideo.videoHeight;
       if (prevGray) { try { prevGray.delete(); } catch(_){} prevGray = null; }
     }
+    updateScaleFactors();
 
-    const W   = canvas.width;
-    const H   = canvas.height;
-    const imu = getIMUDelta(W, H);
+    const DW  = displayCanvas.width;
+    const DH  = displayCanvas.height;
+    const CW  = computeCanvas.width;
+    const CH  = computeCanvas.height;
 
-    // ── Fast-motion shortcut ───────────────────────────────────────────────
+    // IMU delta is in display-space pixels (uses focal length from displayCanvas)
+    const imu = getIMUDelta(DW, DH);
+
+    // ── Fast-motion shortcut (IMU only, no OpenCV) ─────────────────────────
     const imuMag = imu ? Math.hypot(imu.dx, imu.dy) : 0;
     const isFast = imuMag > IMU_FAST_THRESHOLD;
 
     if (isFast && imu) {
-      const maxFastShift = Math.min(W, H) * 0.08;
-      const safeDx = Math.max(-maxFastShift, Math.min(maxFastShift, imu.dx));
-      const safeDy = Math.max(-maxFastShift, Math.min(maxFastShift, imu.dy));
-      shiftAnchors(safeDx, safeDy);
-      ctx.clearRect(0, 0, W, H);
-      drawEdgeAnchors(ctx);
-      drawWires(ctx, W, H);
-      drawUserAnchors(ctx, W, H);
+      // imu.dx/dy are already capped inside getIMUDelta — apply directly
+      shiftAnchors(imu.dx, imu.dy);
+      displayCtx.clearRect(0, 0, DW, DH);
+      drawEdgeAnchors(displayCtx, computeToDisplay);
+      drawWires(displayCtx, DW, DH);
+      drawUserAnchors(displayCtx, DW, DH);
       requestAnimationFrame(loop);
       return;
     }
@@ -96,26 +133,32 @@ export function startVision(video: HTMLVideoElement, canvas: HTMLCanvasElement) 
     frameCount++;
 
     try {
-      tctx.drawImage(video, 0, 0, W, H);
-      const src      = cv.imread(temp);
+      // Draw compute video into compute canvas (low-res)
+      computeCtx.drawImage(computeVideo, 0, 0, CW, CH);
+      const src      = cv.imread(computeCanvas);
       const currGray = new cv.Mat();
       cv.cvtColor(src, currGray, cv.COLOR_RGBA2GRAY);
 
-      // Detect corners — higher maxCorners so all anchors have a good pool
+      // Detect corners in compute-space
       const newCorners = new cv.Mat();
       cv.goodFeaturesToTrack(currGray, newCorners, 300, 0.005, 5);
       const oldCorners = (window as any).__arCorners;
       if (oldCorners) { try { oldCorners.delete(); } catch(_){} }
       ;(window as any).__arCorners = newCorners;
 
-      // ── Global optical flow (fallback) ────────────────────────────────
+      // ── Global optical flow in compute-space ──────────────────────────
       let globalDx = 0, globalDy = 0, globalValid = false;
       if (prevGray && prevGray.cols === currGray.cols && newCorners.rows > 0) {
         const g = computeFlow(cv, prevGray, currGray, newCorners, LK_WIN, LK_LEVELS);
-        if (g) { globalDx = g.dx; globalDy = g.dy; globalValid = true; }
+        if (g) {
+          // Scale flow from compute-space to display-space
+          globalDx = g.dx * computeToDisplay;
+          globalDy = g.dy * computeToDisplay;
+          globalValid = true;
+        }
       }
 
-      // Fuse global flow with IMU — low IMU weight, optical flow leads
+      // Fuse with IMU (both now in display-space)
       let finalDx = 0, finalDy = 0;
       if (imu && globalValid) {
         const imuW = Math.min(0.25, 0.05 + (1 - imu.confidence) * 0.20);
@@ -128,17 +171,23 @@ export function startVision(video: HTMLVideoElement, canvas: HTMLCanvasElement) 
       }
 
       // ── Per-anchor tracking ────────────────────────────────────────────
+      // Anchor world coords are in display-space; track points are in
+      // compute-space. We convert when latching and when applying deltas.
       if (prevGray && prevGray.cols === currGray.cols) {
         for (const a of getAnchors()) {
-          // Top up track points every frame so direction bias never builds up.
-          // Use a wide initial radius on first placement to grab corners in
-          // all directions, then a normal radius for ongoing top-ups.
+          // Convert anchor display-space coords to compute-space for latching
+          const aComputeX = a.wx * displayToCompute;
+          const aComputeY = a.wy * displayToCompute;
+
           if (!a.trackPoints || a.trackPoints.length < TARGET_TRACK_POINTS) {
             const radius = (!a.trackPoints || a.trackPoints.length === 0)
-              ? INITIAL_LATCH_RADIUS
-              : RELATCH_RADIUS;
+              ? INITIAL_LATCH_RADIUS * displayToCompute
+              : RELATCH_RADIUS * displayToCompute;
             const fresh = pickNearbyCorners(
-              newCorners, [{ wx: a.wx, wy: a.wy }], radius, TARGET_TRACK_POINTS
+              newCorners,
+              [{ wx: aComputeX, wy: aComputeY }],
+              radius,
+              TARGET_TRACK_POINTS
             );
             a.trackPoints = mergeTrackPoints(a.trackPoints ?? [], fresh, TARGET_TRACK_POINTS);
           }
@@ -146,9 +195,12 @@ export function startVision(video: HTMLVideoElement, canvas: HTMLCanvasElement) 
           if (a.trackPoints.length >= 3) {
             const local = computeFlow(cv, prevGray, currGray, a.trackPoints, LK_WIN, LK_LEVELS);
             if (local && local.count >= 2) {
+              // Scale local flow from compute-space to display-space
+              const ldx = local.dx * computeToDisplay;
+              const ldy = local.dy * computeToDisplay;
               const imuW = imu ? Math.min(0.25, 0.05 + (1 - imu.confidence) * 0.20) : 0;
-              const dx = imu ? local.dx * (1 - imuW) + imu.dx * imuW : local.dx;
-              const dy = imu ? local.dy * (1 - imuW) + imu.dy * imuW : local.dy;
+              const dx = imu ? ldx * (1 - imuW) + imu.dx * imuW : ldx;
+              const dy = imu ? ldy * (1 - imuW) + imu.dy * imuW : ldy;
               a.wx += dx;
               a.wy += dy;
               a.trackPoints = local.nextPoints;
@@ -165,7 +217,7 @@ export function startVision(video: HTMLVideoElement, canvas: HTMLCanvasElement) 
         }
       }
 
-      // Edge detection every 4th frame
+      // Edge detection every 4th frame — in compute-space, drawn scaled up
       if (frameCount % 4 === 0) {
         const blur  = new cv.Mat();
         cv.GaussianBlur(currGray, blur, new cv.Size(5, 5), 0);
@@ -175,10 +227,10 @@ export function startVision(video: HTMLVideoElement, canvas: HTMLCanvasElement) 
         blur.delete(); edges.delete();
       }
 
-      ctx.clearRect(0, 0, W, H);
-      drawEdgeAnchors(ctx);
-      drawWires(ctx, W, H);
-      drawUserAnchors(ctx, W, H);
+      displayCtx.clearRect(0, 0, DW, DH);
+      drawEdgeAnchors(displayCtx, computeToDisplay);
+      drawWires(displayCtx, DW, DH);
+      drawUserAnchors(displayCtx, DW, DH);
 
       if (prevGray) { try { prevGray.delete(); } catch(_){} }
       prevGray = currGray;
@@ -297,6 +349,7 @@ function isAnyPointVisible(pts: { wx: number; wy: number }[], w: number, h: numb
 }
 
 function extractEdgeAnchors(edges: any) {
+  // edge anchors are in compute-space — stored as-is, scaled when drawing
   const w = edges.cols, h = edges.rows, e = edges.data, step = 14;
   const newAnchors: EdgeAnchor[] = [];
   for (let y = 0; y < h; y += step)
@@ -321,14 +374,18 @@ function mergeEdgeAnchors(oldA: EdgeAnchor[], newA: EdgeAnchor[]): EdgeAnchor[] 
   return merged.slice(0, 300);
 }
 
-function drawEdgeAnchors(ctx: CanvasRenderingContext2D) {
+// scale: computeToDisplay — edge anchors are in compute-space
+function drawEdgeAnchors(ctx: CanvasRenderingContext2D, scale: number) {
   ctx.fillStyle = "rgba(0,255,255,0.4)";
   for (const a of edgeAnchors) {
-    ctx.beginPath(); ctx.arc(a.x, a.y, 2, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath();
+    ctx.arc(a.x * scale, a.y * scale, 2, 0, Math.PI * 2);
+    ctx.fill();
   }
 }
 
 function drawUserAnchors(ctx: CanvasRenderingContext2D, w: number, h: number) {
+  // anchor coords are in display-space — no scaling needed
   for (const a of getAnchors()) {
     if (!isAnyPointVisible([{ wx: a.wx, wy: a.wy }], w, h)) continue;
     ctx.strokeStyle = "rgba(255,220,0,0.2)"; ctx.lineWidth = 1;
