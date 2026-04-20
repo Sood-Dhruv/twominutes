@@ -11,6 +11,7 @@ import {
   exportSession, parseImportedSession, restoreSession,
 } from "@/lib/wires";
 import { startIMU } from "@/lib/imu";
+import WallMapperOnboarding from "@/components/onboarding";
 
 type Mode = "anchor" | "wire";
 type UIState = "normal" | "labelWire" | "labelAnchor" | "exportChooseAnchor" | "importTap" | "exportNaming";
@@ -33,6 +34,22 @@ export default function Page() {
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
 
+  // ── Onboarding gate ────────────────────────────────────────────────────────
+  const [showOnboarding, setShowOnboarding] = useState(false);
+  const [onboardingChecked, setOnboardingChecked] = useState(false);
+
+  useEffect(() => {
+    const alreadyOnboarded = localStorage.getItem("wm_onboarded") === "1";
+    setShowOnboarding(!alreadyOnboarded);
+    setOnboardingChecked(true);
+  }, []);
+
+  const handleOnboardingComplete = () => {
+    localStorage.setItem("wm_onboarded", "1");
+    setShowOnboarding(false);
+  };
+
+  // ── AR state ───────────────────────────────────────────────────────────────
   const [status, setStatus] = useState("Initializing...");
   const [cams, setCams] = useState<MediaDeviceInfo[]>([]);
   const [camId, setCamId] = useState<string | null>(null);
@@ -54,8 +71,10 @@ export default function Page() {
   const drawingRef = useRef(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  // ── Boot ───────────────────────────────────────────────────────────────────
+  // ── Boot (only after onboarding is done) ──────────────────────────────────
   useEffect(() => {
+    if (!onboardingChecked || showOnboarding) return;
+
     const boot = async () => {
       if (startedRef.current) return;
       startedRef.current = true;
@@ -74,9 +93,6 @@ export default function Page() {
         const matched = devices.find(d => d.deviceId === startedDeviceId);
         setCamId(matched?.deviceId ?? devices[0]?.deviceId ?? null);
 
-        // On iPad, IMU permission must come from a user gesture.
-        // We attempt it here (works on Android + iPhone), but on iPad
-        // it will silently return false — user can tap the IMU button manually.
         const imuOk = await startIMU();
         setImuActive(imuOk);
 
@@ -89,8 +105,25 @@ export default function Page() {
       }
     };
     boot();
-  }, []);
+  }, [onboardingChecked, showOnboarding]);
 
+  // ── Show nothing until we've checked localStorage ─────────────────────────
+  if (!onboardingChecked) return null;
+
+  // ── Show onboarding overlay if needed ─────────────────────────────────────
+  if (showOnboarding) {
+    return (
+      <main style={{
+        position: "fixed", inset: 0, background: "#181818",
+        display: "flex", alignItems: "center", justifyContent: "center",
+        padding: "1.5rem",
+      }}>
+        <WallMapperOnboarding onComplete={handleOnboardingComplete} />
+      </main>
+    );
+  }
+
+  // ── Handlers ───────────────────────────────────────────────────────────────
   const handleRequestIMU = async () => {
     const ok = await startIMU();
     setImuActive(ok);
@@ -121,18 +154,16 @@ export default function Page() {
     setAnchorCount(0);
   };
 
-  // ── Coordinate helper ──────────────────────────────────────────────────────
-  const toCanvasCoords = useCallback((clientX: number, clientY: number) => {
+  const toCanvasCoords = (clientX: number, clientY: number) => {
     const canvas = canvasRef.current!;
     const rect = canvas.getBoundingClientRect();
     return {
       x: (clientX - rect.left) * (canvas.width / rect.width),
       y: (clientY - rect.top) * (canvas.height / rect.height),
     };
-  }, []);
+  };
 
-  // ── Hit testing ────────────────────────────────────────────────────────────
-  const hitTestAnchor = useCallback((clientX: number, clientY: number, threshold = 44) => {
+  const hitTestAnchor = (clientX: number, clientY: number, threshold = 44) => {
     const canvas = canvasRef.current!;
     const rect = canvas.getBoundingClientRect();
     const scaleX = canvas.width / rect.width;
@@ -145,9 +176,9 @@ export default function Page() {
       if (Math.hypot(clientX - ax, clientY - ay) < threshold) return i;
     }
     return null;
-  }, []);
+  };
 
-  const hitTestWire = useCallback((clientX: number, clientY: number, threshold = 24) => {
+  const hitTestWire = (clientX: number, clientY: number, threshold = 24) => {
     const canvas = canvasRef.current!;
     const rect = canvas.getBoundingClientRect();
     const scaleX = canvas.width / rect.width;
@@ -161,9 +192,8 @@ export default function Page() {
       if (Math.hypot(clientX - wx, clientY - wy) < threshold) return wire.id;
     }
     return null;
-  }, []);
+  };
 
-  // ── Pointer handlers ───────────────────────────────────────────────────────
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     e.currentTarget.setPointerCapture(e.pointerId);
 
@@ -244,7 +274,6 @@ export default function Page() {
     if (drawingRef.current) { endWire(); drawingRef.current = false; }
   };
 
-  // ── Export ─────────────────────────────────────────────────────────────────
   const handleExportStart = () => {
     if (getAnchors().length === 0) {
       alert("Place at least one labeled anchor on a fixed landmark before exporting.");
@@ -277,7 +306,6 @@ export default function Page() {
     }
   };
 
-  // ── Import ─────────────────────────────────────────────────────────────────
   const handleImport = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -300,9 +328,9 @@ export default function Page() {
       ? "Drag to draw • Tap wire midpoint to label"
       : "Tap to place • Tap anchor to label it";
 
+  // ── AR UI ──────────────────────────────────────────────────────────────────
   return (
     <main style={styles.root}>
-      {/* Status bar */}
       <div style={styles.status}>
         {status}
         {imuActive && <span style={styles.imuBadge}>📡 IMU</span>}
@@ -322,7 +350,6 @@ export default function Page() {
         onPointerCancel={handlePointerCancel}
       />
 
-      {/* Camera switcher */}
       {cams.length > 1 && uiState === "normal" && (
         <select
           style={styles.camSelect}
@@ -337,12 +364,9 @@ export default function Page() {
         </select>
       )}
 
-      {/* ── Main toolbar — hint lives INSIDE so it never overlaps buttons ── */}
       {uiState === "normal" && (
         <div style={styles.toolbarWrapper}>
-          {/* Hint text sits above the button rows, inside the same container */}
           <div style={styles.hint}>{hintText}</div>
-
           <div style={styles.toolbar}>
             <div style={styles.modeGroup}>
               <button
@@ -376,7 +400,6 @@ export default function Page() {
         </div>
       )}
 
-      {/* ── Label wire modal ── */}
       {uiState === "labelWire" && selectedWireId && (
         <div style={styles.modal}>
           <div style={styles.modalBox}>
@@ -406,7 +429,6 @@ export default function Page() {
         </div>
       )}
 
-      {/* ── Label anchor modal ── */}
       {uiState === "labelAnchor" && selectedAnchorIdx !== null && (
         <div style={styles.modal}>
           <div style={styles.modalBox}>
@@ -429,7 +451,6 @@ export default function Page() {
         </div>
       )}
 
-      {/* ── Export: choose reference anchor ── */}
       {uiState === "exportChooseAnchor" && (
         <div style={styles.topBanner}>
           <span>📍 Tap the anchor to use as your reference point</span>
@@ -437,7 +458,6 @@ export default function Page() {
         </div>
       )}
 
-      {/* ── Export: name session ── */}
       {uiState === "exportNaming" && (
         <div style={styles.modal}>
           <div style={styles.modalBox}>
@@ -459,7 +479,6 @@ export default function Page() {
         </div>
       )}
 
-      {/* ── Import: waiting for re-localization tap ── */}
       {uiState === "importTap" && (
         <div style={styles.topBanner}>
           <span>
@@ -509,48 +528,24 @@ const styles: Record<string, React.CSSProperties> = {
     border: "1px solid rgba(255,255,255,0.3)", borderRadius: 6,
     padding: "4px 8px", fontSize: 13,
   },
-
-  // ── Toolbar wrapper: anchors the whole bottom UI block ──────────────────
-  // Using a column flex container so hint always sits above the buttons,
-  // regardless of screen size. This prevents hint from ever floating over buttons.
   toolbarWrapper: {
-    position: "absolute",
-    bottom: 24,
-    left: "50%",
-    transform: "translateX(-50%)",
-    zIndex: 20,
-    display: "flex",
-    flexDirection: "column",
-    alignItems: "center",
-    gap: 6,
-    maxWidth: "95vw",
-    width: "max-content",
+    position: "absolute", bottom: 24, left: "50%",
+    transform: "translateX(-50%)", zIndex: 20,
+    display: "flex", flexDirection: "column", alignItems: "center",
+    gap: 6, maxWidth: "95vw", width: "max-content",
   },
-
-  // Hint is now inside the wrapper, never independently floating
   hint: {
-    color: "rgba(255,255,255,0.55)",
-    fontSize: 12,
-    fontFamily: "system-ui, sans-serif",
-    pointerEvents: "none",
-    whiteSpace: "nowrap",
-    textAlign: "center",
-    background: "rgba(0,0,0,0.35)",
-    padding: "3px 10px",
-    borderRadius: 6,
+    color: "rgba(255,255,255,0.55)", fontSize: 12,
+    fontFamily: "system-ui, sans-serif", pointerEvents: "none",
+    whiteSpace: "nowrap", textAlign: "center",
+    background: "rgba(0,0,0,0.35)", padding: "3px 10px", borderRadius: 6,
   },
-
   toolbar: {
-    display: "flex",
-    gap: 10,
-    alignItems: "center",
-    background: "rgba(0,0,0,0.55)",
-    backdropFilter: "blur(8px)",
-    borderRadius: 16,
-    padding: "10px 16px",
+    display: "flex", gap: 10, alignItems: "center",
+    background: "rgba(0,0,0,0.55)", backdropFilter: "blur(8px)",
+    borderRadius: 16, padding: "10px 16px",
     border: "1px solid rgba(255,255,255,0.15)",
-    flexWrap: "wrap",
-    justifyContent: "center",
+    flexWrap: "wrap", justifyContent: "center",
   },
   modeGroup: { display: "flex", gap: 6 },
   modeBtn: {
