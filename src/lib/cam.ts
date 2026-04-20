@@ -3,19 +3,18 @@
 // facingMode only used for initial boot before we have deviceIds.
 // Returns the active deviceId so the UI can sync the dropdown.
 //
-// Dual-stream strategy:
-//   displayStream  — full native resolution, fed to <video> for display
-//   computeStream  — low-res (max 480p), fed to a hidden <video> for OpenCV
-//   The caller receives both video elements; vision.ts uses the compute one.
-//
-// iPad fixes: see original comments — all still apply.
+// iPad fixes:
+//  - Extended hardware release delay (600ms vs 300ms) — iPadOS holds the
+//    camera hardware longer before releasing it to a new stream request.
+//  - Robust videoWidth polling — iPad often reports videoWidth=0 for longer
+//    than iPhone; we poll up to 5s instead of timing out at 3s.
+//  - Removed video.load() call — on iPadOS this causes a second pipeline
+//    flush that can deadlock the camera on some models.
+//  - Added explicit width/height constraints to force iPadOS out of its
+//    default low-res "compatibility" mode.
 
 let currentStream: MediaStream | null = null;
-let computeStream: MediaStream | null = null;
 let activeDeviceId: string | null = null;
-
-// Max dimension for the compute video (width or height, whichever is larger)
-const COMPUTE_MAX_DIM = 480;
 
 export function getActiveDeviceId(): string | null {
   return activeDeviceId;
@@ -25,6 +24,7 @@ export async function getCameras(): Promise<MediaDeviceInfo[]> {
   const devices = await navigator.mediaDevices.enumerateDevices();
   const cams = devices.filter(d => d.kind === "videoinput");
 
+  // Deduplicate by label
   const unique: MediaDeviceInfo[] = [];
   const seen = new Set<string>();
   for (const cam of cams) {
@@ -35,6 +35,7 @@ export async function getCameras(): Promise<MediaDeviceInfo[]> {
     }
   }
 
+  // Sort: environment/rear cameras first, front last
   unique.sort((a, b) => {
     const aFront = isFrontCamera(a.label);
     const bFront = isFrontCamera(b.label);
@@ -51,121 +52,150 @@ function isFrontCamera(label: string): boolean {
   return l.includes("front") || l.includes("facetime") || l.includes("user") || l.includes("facing front");
 }
 
-async function stopAllStreams(video: HTMLVideoElement, computeVideo: HTMLVideoElement) {
-  currentStream?.getTracks().forEach(t => t.stop());
-  computeStream?.getTracks().forEach(t => t.stop());
-  currentStream = null;
-  computeStream = null;
-  video.srcObject = null;
-  computeVideo.srcObject = null;
-  await new Promise(r => setTimeout(r, 600));
-}
-
 export async function startCamera(
   video: HTMLVideoElement,
-  computeVideo: HTMLVideoElement,
   deviceId?: string
-): Promise<{ width: number; height: number; computeWidth: number; computeHeight: number; deviceId: string }> {
+): Promise<{ width: number; height: number; deviceId: string }> {
+  // Full hard stop of previous stream
+  if (currentStream) {
+    currentStream.getTracks().forEach(t => t.stop());
+    currentStream = null;
+  }
 
-  await stopAllStreams(video, computeVideo);
+  // Detach srcObject BEFORE requesting new stream.
+  // NOTE: do NOT call video.load() here — on iPadOS it triggers a second
+  // media pipeline flush that can permanently lock the camera hardware
+  // until the page is reloaded.
+  video.srcObject = null;
 
-  // ── Display stream: full native resolution ────────────────────────────────
-  const displayCandidates: MediaStreamConstraints[] = deviceId
-    ? [
-        { audio: false, video: { deviceId: { exact: deviceId }, width: { ideal: 1920 }, height: { ideal: 1080 } } },
-        { audio: false, video: { deviceId: { exact: deviceId }, width: { ideal: 1280 }, height: { ideal: 720 } } },
-        { audio: false, video: { deviceId: { exact: deviceId } } },
-      ]
-    : [
-        { audio: false, video: { facingMode: { ideal: "environment" }, width: { ideal: 1280 }, height: { ideal: 720 } } },
-        { audio: false, video: { facingMode: { ideal: "environment" } } },
-        { audio: false, video: true },
-      ];
+  // Give iPadOS/iOS time to fully release camera hardware.
+  // iPad needs 600ms; iPhone is fine with 300ms. Using 600ms for both is safe.
+  await new Promise(r => setTimeout(r, 600));
+
+  const constraintCandidates: MediaStreamConstraints[] = [];
+
+  if (deviceId) {
+    // Specific camera requested — always use deviceId: exact.
+    // Include explicit resolution hints so iPadOS doesn't default to
+    // a tiny 192×144 "compatibility" stream on older iPad models.
+    constraintCandidates.push(
+      {
+        audio: false,
+        video: {
+          deviceId: { exact: deviceId },
+          width: { ideal: 1280 },
+          height: { ideal: 720 },
+        },
+      },
+      {
+        audio: false,
+        video: {
+          deviceId: { exact: deviceId },
+          width: { ideal: 640 },
+          height: { ideal: 480 },
+        },
+      },
+      {
+        audio: false,
+        video: { deviceId: { exact: deviceId } },
+      }
+    );
+  } else {
+    // Boot — no deviceId yet. Use facingMode to get rear camera,
+    // then read back the actual deviceId from the stream.
+    // On iPad the rear camera is "environment" just like iPhone.
+    constraintCandidates.push(
+      {
+        audio: false,
+        video: {
+          facingMode: { ideal: "environment" },
+          width: { ideal: 1280 },
+          height: { ideal: 720 },
+        },
+      },
+      {
+        audio: false,
+        video: {
+          facingMode: { ideal: "environment" },
+          width: { ideal: 640 },
+          height: { ideal: 480 },
+        },
+      },
+      {
+        audio: false,
+        video: { facingMode: { ideal: "environment" } },
+      },
+      {
+        audio: false,
+        video: true, // bare fallback — let browser pick
+      }
+    );
+  }
 
   let stream: MediaStream | null = null;
   let lastErr: unknown;
-  for (const c of displayCandidates) {
-    try { stream = await navigator.mediaDevices.getUserMedia(c); break; }
-    catch (err) { lastErr = err; }
+
+  for (const constraints of constraintCandidates) {
+    try {
+      stream = await navigator.mediaDevices.getUserMedia(constraints);
+      break;
+    } catch (err) {
+      lastErr = err;
+      console.warn("Camera constraint failed, trying next:", constraints, err);
+    }
   }
+
   if (!stream) throw lastErr;
+
   currentStream = stream;
-
-  // Read back the real deviceId from the display stream
-  const track = stream.getVideoTracks()[0];
-  const settings = track?.getSettings();
-  activeDeviceId = settings?.deviceId ?? deviceId ?? null;
-
   video.srcObject = stream;
-  await waitForVideo(video);
 
-  const W = video.videoWidth;
-  const H = video.videoHeight;
-
-  // ── Compute stream: low-res, same camera ──────────────────────────────────
-  // Scale down so the longer dimension is COMPUTE_MAX_DIM
-  const scale = Math.min(1, COMPUTE_MAX_DIM / Math.max(W, H));
-  const cW = Math.round(W * scale);
-  const cH = Math.round(H * scale);
-
-  const computeCandidates: MediaStreamConstraints[] = activeDeviceId
-    ? [
-        { audio: false, video: { deviceId: { exact: activeDeviceId }, width: { ideal: cW }, height: { ideal: cH } } },
-        { audio: false, video: { deviceId: { exact: activeDeviceId }, width: { max: cW }, height: { max: cH } } },
-        { audio: false, video: { deviceId: { exact: activeDeviceId } } },
-      ]
-    : [
-        { audio: false, video: { facingMode: { ideal: "environment" }, width: { ideal: cW }, height: { ideal: cH } } },
-        { audio: false, video: { facingMode: { ideal: "environment" } } },
-      ];
-
-  let cStream: MediaStream | null = null;
-  for (const c of computeCandidates) {
-    try { cStream = await navigator.mediaDevices.getUserMedia(c); break; }
-    catch (_) {}
-  }
-
-  // If compute stream fails entirely, fall back to reusing the display stream
-  // (suboptimal for CPU but never crashes the app)
-  computeStream = cStream ?? stream;
-  computeVideo.srcObject = computeStream;
-  await waitForVideo(computeVideo);
-
-  return {
-    width: W,
-    height: H,
-    computeWidth: computeVideo.videoWidth,
-    computeHeight: computeVideo.videoHeight,
-    deviceId: activeDeviceId ?? "",
-  };
-}
-
-async function waitForVideo(video: HTMLVideoElement): Promise<void> {
+  // Wait for metadata — iPad can take much longer than iPhone.
+  // We use a polling approach instead of just onloadedmetadata + timeout,
+  // because on some iPad models the event fires before videoWidth is set.
   await new Promise<void>((resolve) => {
-    const onMeta = () => { video.removeEventListener("loadedmetadata", onMeta); resolve(); };
+    const onMeta = () => {
+      video.removeEventListener("loadedmetadata", onMeta);
+      resolve();
+    };
     video.addEventListener("loadedmetadata", onMeta);
+    // Hard timeout fallback at 5s (iPad on cold boot can be slow)
     setTimeout(resolve, 5000);
   });
 
+  // Extra poll for videoWidth — iPad sometimes reports 0 even after
+  // loadedmetadata fires. Poll every 100ms for up to 3s.
   if (video.videoWidth === 0) {
     await new Promise<void>((resolve) => {
       let attempts = 0;
       const poll = setInterval(() => {
         attempts++;
-        if (video.videoWidth > 0 || attempts >= 30) { clearInterval(poll); resolve(); }
+        if (video.videoWidth > 0 || attempts >= 30) {
+          clearInterval(poll);
+          resolve();
+        }
       }, 100);
     });
   }
 
   await video.play().catch(() => {});
+
+  // Read back the actual deviceId from the stream track
+  const track = stream.getVideoTracks()[0];
+  const settings = track?.getSettings();
+  activeDeviceId = settings?.deviceId ?? deviceId ?? null;
+
+  return {
+    width: video.videoWidth,
+    height: video.videoHeight,
+    deviceId: activeDeviceId ?? "",
+  };
 }
 
-export function stopCamera(video: HTMLVideoElement, computeVideo: HTMLVideoElement) {
-  currentStream?.getTracks().forEach(t => t.stop());
-  computeStream?.getTracks().forEach(t => t.stop());
-  currentStream = null;
-  computeStream = null;
-  video.srcObject = null;
-  computeVideo.srcObject = null;
+export function stopCamera() {
+  if (currentStream) {
+    currentStream.getTracks().forEach(t => t.stop());
+    currentStream = null;
+  }
   activeDeviceId = null;
 }
