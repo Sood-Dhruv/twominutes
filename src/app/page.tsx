@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState, useCallback } from "react";
+import { useEffect, useRef, useState } from "react";
 import { loadCV } from "@/lib/cv";
 import { startCamera, getCameras } from "@/lib/cam";
 import { startVision, resetVisionState } from "@/lib/vision";
@@ -31,7 +31,7 @@ function formatCameraLabel(label: string, index: number): string {
 }
 
 export default function Page() {
-  const videoRef = useRef<HTMLVideoElement>(null);
+  const videoRef  = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
 
   // ── Onboarding gate ────────────────────────────────────────────────────────
@@ -67,11 +67,11 @@ export default function Page() {
   const [pendingSession, setPendingSession] = useState<any>(null);
   const [exportAnchorIdx, setExportAnchorIdx] = useState<number | null>(null);
 
-  const startedRef = useRef(false);
-  const drawingRef = useRef(false);
+  const startedRef  = useRef(false);
+  const drawingRef  = useRef(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  // ── Boot (only after onboarding is done) ──────────────────────────────────
+  // ── Boot ───────────────────────────────────────────────────────────────────
   useEffect(() => {
     if (!onboardingChecked || showOnboarding) return;
 
@@ -107,10 +107,8 @@ export default function Page() {
     boot();
   }, [onboardingChecked, showOnboarding]);
 
-  // ── Show nothing until we've checked localStorage ─────────────────────────
   if (!onboardingChecked) return null;
 
-  // ── Show onboarding overlay if needed ─────────────────────────────────────
   if (showOnboarding) {
     return (
       <main style={{
@@ -328,7 +326,6 @@ export default function Page() {
       ? "Drag to draw • Tap wire midpoint to label"
       : "Tap to place • Tap anchor to label it";
 
-  // ── AR UI ──────────────────────────────────────────────────────────────────
   return (
     <main style={styles.root}>
       <div style={styles.status}>

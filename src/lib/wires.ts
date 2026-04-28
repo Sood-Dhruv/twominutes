@@ -7,10 +7,10 @@ export type RelPoint = { rx: number; ry: number };
 export type Wire = {
   id: string;
   ownerAnchorId: string;
-  relPoints: RelPoint[];       // offsets from owner anchor, set at draw time
+  relPoints: RelPoint[];
   color: string;
   label: string;
-  trackPoints: { x: number; y: number }[]; // kept for type compat, unused now
+  trackPoints: { x: number; y: number }[];
 };
 
 export type RelativeWire = {
@@ -31,28 +31,23 @@ export type ExportedSession = {
 
 let wires: Wire[] = [];
 let activeWire: Wire | null = null;
-let activeOwnerWx = 0;
-let activeOwnerWy = 0;
 
 const WIRE_COLORS = ["#FF3B30", "#FF9500", "#34C759", "#007AFF", "#AF52DE"];
 let colorIndex = 0;
 
 function makeId() { return Math.random().toString(36).slice(2, 9); }
 
-/**
- * Start drawing a wire. Returns false if no anchor exists yet.
- */
 export function startWire(wx: number, wy: number): boolean {
   const nearest = getNearestAnchor(wx, wy);
-  if (!nearest) return false;  // block draw — caller shows hint
+  if (!nearest) return false;
 
-  activeOwnerWx = nearest.anchor.wx;
-  activeOwnerWy = nearest.anchor.wy;
+  const ownerWx = nearest.anchor.wx;
+  const ownerWy = nearest.anchor.wy;
 
   activeWire = {
     id: makeId(),
     ownerAnchorId: nearest.anchor.id,
-    relPoints: [{ rx: wx - activeOwnerWx, ry: wy - activeOwnerWy }],
+    relPoints: [{ rx: wx - ownerWx, ry: wy - ownerWy }],
     color: WIRE_COLORS[colorIndex % WIRE_COLORS.length],
     label: "",
     trackPoints: [],
@@ -63,9 +58,17 @@ export function startWire(wx: number, wy: number): boolean {
 
 export function extendWire(wx: number, wy: number) {
   if (!activeWire) return;
+
+  // Re-read the owner anchor's CURRENT tracked position.
+  // The anchor moves every frame via vision.ts, so using a stale
+  // snapshot from startWire() would bake in any drift that occurred
+  // during the draw stroke.
+  const owner = getAnchors().find(a => a.id === activeWire!.ownerAnchorId);
+  if (!owner) return;
+
   const last = activeWire.relPoints[activeWire.relPoints.length - 1];
-  const rx = wx - activeOwnerWx;
-  const ry = wy - activeOwnerWy;
+  const rx = wx - owner.wx;
+  const ry = wy - owner.wy;
   if (Math.hypot(rx - last.rx, ry - last.ry) > 4)
     activeWire.relPoints.push({ rx, ry });
 }
@@ -76,11 +79,6 @@ export function endWire() {
   activeWire = null;
 }
 
-/**
- * Compute the current world-space points for a wire by adding
- * the owner anchor's current position to each stored offset.
- * This is the ONLY place where wire positions are calculated.
- */
 export function getWireWorldPoints(wire: Wire): { wx: number; wy: number }[] {
   const anchors = getAnchors();
   const owner = anchors.find(a => a.id === wire.ownerAnchorId);
@@ -106,8 +104,22 @@ export function setWireColor(id: string, color: string) {
   if (w) w.color = color;
 }
 
-// applyShiftToWire is now a no-op — wires track their owner automatically
 export function applyShiftToWire(_wire: Wire, _dx: number, _dy: number) {}
+
+// Add this export after applyShiftToWire:
+
+// NEW: apply a vector transform to all relPoints in all wires.
+// Vectors transform differently from points — no translation, only rotation.
+// Used by vision.ts when screen orientation changes.
+export function transformWireRelPoints(fn: (rx: number, ry: number) => { rx: number; ry: number }) {
+  for (const wire of wires) {
+    wire.relPoints = wire.relPoints.map(p => fn(p.rx, p.ry));
+  }
+  // Also transform any in-progress wire
+  if (activeWire) {
+    activeWire.relPoints = activeWire.relPoints.map(p => fn(p.rx, p.ry));
+  }
+}
 
 // ─── Export ───────────────────────────────────────────────────────────────────
 
@@ -171,9 +183,7 @@ export function restoreSession(
     label: a.label,
   }));
 
-  // Rebuild wires: find owner anchor by index, store relative offsets
-  wires = session.wires.map((w, i) => {
-    // Use referenceAnchorIndex-relative anchor as owner — fall back to anchor 0
+  wires = session.wires.map(w => {
     const ownerAnchor = anchors[session.referenceAnchorIndex] ?? anchors[0];
     return {
       id: w.id,
