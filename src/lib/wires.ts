@@ -59,10 +59,9 @@ export function startWire(wx: number, wy: number): boolean {
 export function extendWire(wx: number, wy: number) {
   if (!activeWire) return;
 
-  // Re-read the owner anchor's CURRENT tracked position.
-  // The anchor moves every frame via vision.ts, so using a stale
-  // snapshot from startWire() would bake in any drift that occurred
-  // during the draw stroke.
+  // Read owner anchor's CURRENT tracked position — not a stale snapshot.
+  // The anchor moves every frame via vision.ts, so relPoints must be
+  // computed relative to where the anchor is NOW.
   const owner = getAnchors().find(a => a.id === activeWire!.ownerAnchorId);
   if (!owner) return;
 
@@ -105,21 +104,6 @@ export function setWireColor(id: string, color: string) {
 }
 
 export function applyShiftToWire(_wire: Wire, _dx: number, _dy: number) {}
-
-// Add this export after applyShiftToWire:
-
-// NEW: apply a vector transform to all relPoints in all wires.
-// Vectors transform differently from points — no translation, only rotation.
-// Used by vision.ts when screen orientation changes.
-export function transformWireRelPoints(fn: (rx: number, ry: number) => { rx: number; ry: number }) {
-  for (const wire of wires) {
-    wire.relPoints = wire.relPoints.map(p => fn(p.rx, p.ry));
-  }
-  // Also transform any in-progress wire
-  if (activeWire) {
-    activeWire.relPoints = activeWire.relPoints.map(p => fn(p.rx, p.ry));
-  }
-}
 
 // ─── Export ───────────────────────────────────────────────────────────────────
 

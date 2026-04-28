@@ -14,8 +14,8 @@
 //     computeToDisplay = DW / CW  (multiply compute-space → display-space)
 //     displayToCompute = CW / DW  (multiply display-space → compute-space)
 
-import { getAnchors, applyWorldShift as shiftAnchors, transformAnchorPositions } from "./anchors";
-import { getWires, getActiveWire, getWireWorldPoints, transformWireRelPoints } from "./wires";
+import { getAnchors, applyWorldShift as shiftAnchors } from "./anchors";
+import { getWires, getActiveWire, getWireWorldPoints } from "./wires";
 import { getIMUDelta, setFocalLength } from "./imu";
 
 type EdgeAnchor = { x: number; y: number; life: number };
@@ -39,10 +39,6 @@ const RELATCH_RADIUS       = 80;
 let displayToCompute = 1;
 let computeToDisplay = 1;
 
-// Track orientation angle so we can detect rotations and transform coordinates.
-// Initialised to current angle (or 0 if API unavailable).
-let lastOrientationAngle: number = (screen.orientation?.angle ?? 0);
-
 export function resetVisionState() {
   currentLoopId++;
   if (prevGray) { try { prevGray.delete(); } catch (_) {} prevGray = null; }
@@ -52,7 +48,6 @@ export function resetVisionState() {
   if (c) { try { c.delete(); } catch (_) {} (window as any).__arCorners = null; }
 }
 
-// Single video element — we scale it into computeCanvas ourselves via drawImage.
 export function startVision(
   video: HTMLVideoElement,
   displayCanvas: HTMLCanvasElement,
@@ -65,7 +60,6 @@ export function startVision(
 
   const displayCtx = displayCanvas.getContext("2d")!;
 
-  // Offscreen compute canvas — sized in resizeComputeCanvas()
   const computeCanvas = document.createElement("canvas");
   computeCanvas.width  = 1;
   computeCanvas.height = 1;
@@ -79,6 +73,9 @@ export function startVision(
   }
 
   function resizeComputeCanvas(vw: number, vh: number) {
+    // Scale so the longer dimension equals COMPUTE_MAX_DIM, preserving AR.
+    // drawImage(video, 0, 0, CW, CH) — 5-arg form — scales the entire
+    // source frame to CW×CH. Not a crop. Works on all devices/orientations.
     const scale = Math.min(1, COMPUTE_MAX_DIM / Math.max(vw, vh));
     computeCanvas.width  = Math.round(vw * scale);
     computeCanvas.height = Math.round(vh * scale);
@@ -95,56 +92,14 @@ export function startVision(
       return;
     }
 
-    // Sync display canvas to video (rotation, camera switch)
     if (
       displayCanvas.width  !== video.videoWidth ||
       displayCanvas.height !== video.videoHeight
     ) {
-      const oldW = displayCanvas.width;
-      const oldH = displayCanvas.height;
-      const newW = video.videoWidth;
-      const newH = video.videoHeight;
-
-      // Detect a true orientation rotation: dimensions swapped
-      // (as opposed to a plain resolution change like switching cameras).
-      const isSwap = (oldW === newH && oldH === newW);
-
-      if (isSwap && getAnchors().length > 0) {
-        // Determine rotation direction via screen.orientation.angle delta.
-        // delta=90  → device rotated CCW (angle 0→90 or 90→180 etc.)
-        // delta=270 → device rotated CW  (angle 0→270)
-        // delta=180 → upside-down flip
-        const newAngle = screen.orientation?.angle ?? lastOrientationAngle;
-        const delta = ((newAngle - lastOrientationAngle) + 360) % 360;
-
-        if (delta === 90) {
-          // CCW rotation: point transform  new=(H_old - y, x)
-          //               vector transform new_r=(-ry, rx)
-          transformAnchorPositions((wx, wy) => ({ wx: oldH - wy, wy: wx }));
-          transformWireRelPoints((rx, ry) => ({ rx: -ry, ry: rx }));
-        } else if (delta === 270) {
-          // CW rotation: point transform  new=(y, W_old - x)
-          //              vector transform new_r=(ry, -rx)
-          transformAnchorPositions((wx, wy) => ({ wx: wy, wy: oldW - wx }));
-          transformWireRelPoints((rx, ry) => ({ rx: ry, ry: -rx }));
-        } else if (delta === 180) {
-          // 180° flip: point transform  new=(W_old - x, H_old - y)
-          //            vector transform new_r=(-rx, -ry)
-          transformAnchorPositions((wx, wy) => ({ wx: oldW - wx, wy: oldH - wy }));
-          transformWireRelPoints((rx, ry) => ({ rx: -rx, ry: -ry }));
-        }
-        // delta===0 shouldn't happen on a real swap but is a no-op if it does
-
-        lastOrientationAngle = newAngle;
-      } else {
-        // Not a swap — just update the stored angle (camera switch or plain resize)
-        lastOrientationAngle = screen.orientation?.angle ?? lastOrientationAngle;
-      }
-
-      displayCanvas.width  = newW;
-      displayCanvas.height = newH;
-      setFocalLength(newW);
-      resizeComputeCanvas(newW, newH);
+      displayCanvas.width  = video.videoWidth;
+      displayCanvas.height = video.videoHeight;
+      setFocalLength(displayCanvas.width);
+      resizeComputeCanvas(video.videoWidth, video.videoHeight);
     }
 
     const DW = displayCanvas.width;
@@ -180,7 +135,7 @@ export function startVision(
       if (oldCorners) { try { oldCorners.delete(); } catch(_){} }
       ;(window as any).__arCorners = newCorners;
 
-      // ── Global optical flow (compute-space → scale to display-space) ──
+      // ── Global optical flow ────────────────────────────────────────────
       let globalDx = 0, globalDy = 0, globalValid = false;
       if (prevGray && prevGray.cols === currGray.cols && newCorners.rows > 0) {
         const g = computeFlow(cv, prevGray, currGray, newCorners, LK_WIN, LK_LEVELS);
@@ -205,6 +160,21 @@ export function startVision(
       // ── Per-anchor tracking ────────────────────────────────────────────
       if (prevGray && prevGray.cols === currGray.cols) {
         for (const a of getAnchors()) {
+
+          // ── Off-screen freeze ──────────────────────────────────────────
+          // If the anchor is well outside the visible frame, stop updating
+          // it. Applying global flow to an off-screen anchor just
+          // accumulates error every frame. Freeze it and force a relatch
+          // when it comes back into view.
+          const OFFSCREEN_MARGIN = 150; // px in display space
+          if (
+            a.wx < -OFFSCREEN_MARGIN || a.wx > DW + OFFSCREEN_MARGIN ||
+            a.wy < -OFFSCREEN_MARGIN || a.wy > DH + OFFSCREEN_MARGIN
+          ) {
+            a.trackPoints = [];
+            continue;
+          }
+
           const aComputeX = a.wx * displayToCompute;
           const aComputeY = a.wy * displayToCompute;
 
@@ -243,7 +213,6 @@ export function startVision(
         }
       }
 
-      // Edge detection every 4th frame
       if (frameCount % 4 === 0) {
         const blur  = new cv.Mat();
         cv.GaussianBlur(currGray, blur, new cv.Size(5, 5), 0);

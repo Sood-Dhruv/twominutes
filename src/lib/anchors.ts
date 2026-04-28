@@ -32,17 +32,6 @@ export function applyWorldShift(dx: number, dy: number) {
   for (const a of userAnchors) { a.wx += dx; a.wy += dy; }
 }
 
-// NEW: apply an arbitrary point transform to all anchor world positions.
-// Used by vision.ts when the screen orientation changes.
-export function transformAnchorPositions(fn: (wx: number, wy: number) => { wx: number; wy: number }) {
-  for (const a of userAnchors) {
-    const t = fn(a.wx, a.wy);
-    a.wx = t.wx;
-    a.wy = t.wy;
-    a.trackPoints = []; // force relatch after rotation — old track points are in stale coordinate space
-  }
-}
-
 export function getNearestAnchor(
   wx: number, wy: number
 ): { anchor: UserAnchor; index: number } | null {
