@@ -3,14 +3,13 @@
 import { useEffect, useRef, useState } from "react";
 import { loadCV } from "@/lib/cv";
 import { startCamera, getCameras } from "@/lib/cam";
-import { startVision, resetVisionState } from "@/lib/vision";
+import { startVision, resetVisionState, getEdgeWarning } from "@/lib/vision";
 import { addAnchor, getAnchors, setAnchors, setAnchorLabel, clearAnchors } from "@/lib/anchors";
 import {
   startWire, extendWire, endWire, clearWires, undoLastWire,
   getWires, getWireWorldPoints, setWireLabel, setWireColor,
   exportSession, parseImportedSession, restoreSession,
 } from "@/lib/wires";
-import { startIMU } from "@/lib/imu";
 import WallMapperOnboarding from "@/components/onboarding";
 
 type Mode = "anchor" | "wire";
@@ -31,10 +30,11 @@ function formatCameraLabel(label: string, index: number): string {
 }
 
 export default function Page() {
-  const videoRef  = useRef<HTMLVideoElement>(null);
-  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const videoRef   = useRef<HTMLVideoElement>(null);
+  const canvasRef  = useRef<HTMLCanvasElement>(null);
+  const glowRef    = useRef<HTMLDivElement>(null);   // edge glow overlay
 
-  // ── Onboarding gate ────────────────────────────────────────────────────────
+  // ── Onboarding ─────────────────────────────────────────────────────────────
   const [showOnboarding, setShowOnboarding] = useState(false);
   const [onboardingChecked, setOnboardingChecked] = useState(false);
 
@@ -50,20 +50,19 @@ export default function Page() {
   };
 
   // ── AR state ───────────────────────────────────────────────────────────────
-  const [status, setStatus] = useState("Initializing...");
-  const [cams, setCams] = useState<MediaDeviceInfo[]>([]);
-  const [camId, setCamId] = useState<string | null>(null);
-  const [mode, setMode] = useState<Mode>("wire");
-  const [wireCount, setWireCount] = useState(0);
+  const [status, setStatus]         = useState("Initializing...");
+  const [cams, setCams]             = useState<MediaDeviceInfo[]>([]);
+  const [camId, setCamId]           = useState<string | null>(null);
+  const [mode, setMode]             = useState<Mode>("wire");
+  const [wireCount, setWireCount]   = useState(0);
   const [anchorCount, setAnchorCount] = useState(0);
-  const [imuActive, setImuActive] = useState(false);
   const [noAnchorHint, setNoAnchorHint] = useState(false);
 
-  const [uiState, setUiState] = useState<UIState>("normal");
+  const [uiState, setUiState]               = useState<UIState>("normal");
   const [selectedWireId, setSelectedWireId] = useState<string | null>(null);
   const [selectedAnchorIdx, setSelectedAnchorIdx] = useState<number | null>(null);
-  const [labelInput, setLabelInput] = useState("");
-  const [sessionLabel, setSessionLabel] = useState("");
+  const [labelInput, setLabelInput]         = useState("");
+  const [sessionLabel, setSessionLabel]     = useState("");
   const [pendingSession, setPendingSession] = useState<any>(null);
   const [exportAnchorIdx, setExportAnchorIdx] = useState<number | null>(null);
 
@@ -93,9 +92,6 @@ export default function Page() {
         const matched = devices.find(d => d.deviceId === startedDeviceId);
         setCamId(matched?.deviceId ?? devices[0]?.deviceId ?? null);
 
-        const imuOk = await startIMU();
-        setImuActive(imuOk);
-
         setStatus("Starting AR...");
         startVision(video, canvasRef.current!);
         setStatus("Ready");
@@ -107,8 +103,40 @@ export default function Page() {
     boot();
   }, [onboardingChecked, showOnboarding]);
 
-  if (!onboardingChecked) return null;
+  // ── Edge glow loop ─────────────────────────────────────────────────────────
+  // Runs independently of React render cycle — direct DOM mutation for perf.
+  useEffect(() => {
+    if (!onboardingChecked || showOnboarding) return;
+    let rafId: number;
 
+    const RED   = "rgba(255, 40, 40, 0.72)";
+    const NONE  = "transparent";
+    const SIZE  = "60px";
+
+    function glowLoop() {
+      const el = glowRef.current;
+      if (el) {
+        const w = getEdgeWarning();
+        // Build box-shadow on each active edge only
+        const shadows: string[] = [];
+        if (w.top)    shadows.push(`inset 0 ${SIZE} ${SIZE} -20px ${RED}`);
+        if (w.bottom) shadows.push(`inset 0 -${SIZE} ${SIZE} -20px ${RED}`);
+        if (w.left)   shadows.push(`inset ${SIZE} 0 ${SIZE} -20px ${RED}`);
+        if (w.right)  shadows.push(`inset -${SIZE} 0 ${SIZE} -20px ${RED}`);
+        el.style.boxShadow = shadows.length ? shadows.join(", ") : "none";
+
+        // Warning text — show if any edge is active
+        const any = w.top || w.bottom || w.left || w.right;
+        el.dataset.warn = any ? "1" : "0";
+      }
+      rafId = requestAnimationFrame(glowLoop);
+    }
+
+    rafId = requestAnimationFrame(glowLoop);
+    return () => cancelAnimationFrame(rafId);
+  }, [onboardingChecked, showOnboarding]);
+
+  if (!onboardingChecked) return null;
   if (showOnboarding) {
     return (
       <main style={{
@@ -122,12 +150,6 @@ export default function Page() {
   }
 
   // ── Handlers ───────────────────────────────────────────────────────────────
-  const handleRequestIMU = async () => {
-    const ok = await startIMU();
-    setImuActive(ok);
-    if (!ok) alert("Motion permission denied. IMU tracking won't be available.");
-  };
-
   const handleSwitchCamera = async (id: string) => {
     if (id === camId) return;
     const prevId = camId;
@@ -157,7 +179,7 @@ export default function Page() {
     const rect = canvas.getBoundingClientRect();
     return {
       x: (clientX - rect.left) * (canvas.width / rect.width),
-      y: (clientY - rect.top) * (canvas.height / rect.height),
+      y: (clientY - rect.top)  * (canvas.height / rect.height),
     };
   };
 
@@ -328,12 +350,10 @@ export default function Page() {
 
   return (
     <main style={styles.root}>
-      <div style={styles.status}>
-        {status}
-        {imuActive && <span style={styles.imuBadge}>📡 IMU</span>}
-      </div>
+      <div style={styles.status}>{status}</div>
 
       <video ref={videoRef} autoPlay playsInline muted style={styles.video} />
+
       <canvas
         ref={canvasRef}
         style={{
@@ -346,6 +366,11 @@ export default function Page() {
         onPointerUp={handlePointerUp}
         onPointerCancel={handlePointerCancel}
       />
+
+      {/* Edge glow + warning overlay — mutated directly by rAF loop */}
+      <div ref={glowRef} style={styles.glowOverlay}>
+        <div style={styles.glowWarningText} aria-hidden="true" />
+      </div>
 
       {cams.length > 1 && uiState === "normal" && (
         <select
@@ -374,13 +399,6 @@ export default function Page() {
                 onClick={() => setMode("anchor")}>📍 Anchor</button>
             </div>
             <div style={styles.actionGroup}>
-              {!imuActive && (
-                <button
-                  style={{ ...styles.actionBtn, borderColor: "rgba(255,200,0,0.5)", color: "#FFD60A" }}
-                  onClick={handleRequestIMU}>
-                  📡 IMU
-                </button>
-              )}
               <button style={styles.actionBtn}
                 onClick={() => { undoLastWire(); setWireCount(c => Math.max(0, c - 1)); }}
                 disabled={wireCount === 0}>↩</button>
@@ -509,15 +527,20 @@ const styles: Record<string, React.CSSProperties> = {
     position: "absolute", inset: 0, width: "100%", height: "100%",
     background: "transparent", touchAction: "none",
   },
+  glowOverlay: {
+    position: "absolute", inset: 0, zIndex: 15,
+    pointerEvents: "none",
+    borderRadius: 0,
+    transition: "box-shadow 0.15s ease",
+  },
+  glowWarningText: {
+    // Handled via dataset.warn in the rAF loop — CSS content trick
+    display: "none",
+  },
   status: {
     position: "absolute", top: 12, left: 12, color: "lime",
     fontFamily: "monospace", fontSize: 12, zIndex: 20,
     background: "rgba(0,0,0,0.4)", padding: "2px 8px", borderRadius: 4,
-    display: "flex", alignItems: "center", gap: 8,
-  },
-  imuBadge: {
-    fontSize: 11, color: "#FFD60A", background: "rgba(255,214,10,0.15)",
-    padding: "1px 6px", borderRadius: 4, border: "1px solid rgba(255,214,10,0.3)",
   },
   camSelect: {
     position: "absolute", top: 12, right: 12, zIndex: 20,

@@ -1,8 +1,7 @@
-// vision.ts — anchor-relative architecture
+// vision.ts — anchor-relative architecture, no IMU
 
 import { getAnchors, applyWorldShift as shiftAnchors } from "./anchors";
 import { getWires, getActiveWire, getWireWorldPoints } from "./wires";
-import { getIMUDelta, setFocalLength } from "./imu";
 
 type EdgeAnchor = { x: number; y: number; life: number };
 let edgeAnchors: EdgeAnchor[] = [];
@@ -12,7 +11,6 @@ let frameCount = 0;
 
 const COMPUTE_MAX_DIM = 480;
 
-const IMU_FAST_THRESHOLD = 4;
 const LK_WIN    = 21;
 const LK_LEVELS = 3;
 const MAX_DISP  = 60;
@@ -21,14 +19,28 @@ const TARGET_TRACK_POINTS  = 12;
 const INITIAL_LATCH_RADIUS = 120;
 const RELATCH_RADIUS       = 80;
 
+// How close to the edge (display px) before we warn
+const EDGE_WARN_MARGIN = 80;
+
 let displayToCompute = 1;
 let computeToDisplay = 1;
+
+// Which edges have anchors approaching them — read by page.tsx each frame
+export type EdgeWarning = {
+  top: boolean;
+  bottom: boolean;
+  left: boolean;
+  right: boolean;
+};
+let edgeWarning: EdgeWarning = { top: false, bottom: false, left: false, right: false };
+export function getEdgeWarning(): EdgeWarning { return edgeWarning; }
 
 export function resetVisionState() {
   currentLoopId++;
   if (prevGray) { try { prevGray.delete(); } catch (_) {} prevGray = null; }
   edgeAnchors = [];
   frameCount = 0;
+  edgeWarning = { top: false, bottom: false, left: false, right: false };
   const c = (window as any).__arCorners;
   if (c) { try { c.delete(); } catch (_) {} (window as any).__arCorners = null; }
 }
@@ -53,7 +65,6 @@ export function startVision(
   displayCanvas.width  = video.videoWidth  || 1;
   displayCanvas.height = video.videoHeight || 1;
   if (video.videoWidth > 0) {
-    setFocalLength(displayCanvas.width);
     resizeComputeCanvas(video.videoWidth, video.videoHeight);
   }
 
@@ -80,7 +91,6 @@ export function startVision(
     ) {
       displayCanvas.width  = video.videoWidth;
       displayCanvas.height = video.videoHeight;
-      setFocalLength(displayCanvas.width);
       resizeComputeCanvas(video.videoWidth, video.videoHeight);
     }
 
@@ -88,20 +98,6 @@ export function startVision(
     const DH = displayCanvas.height;
     const CW = computeCanvas.width;
     const CH = computeCanvas.height;
-
-    const imu = getIMUDelta(DW, DH);
-
-    // ── Fast-motion shortcut ───────────────────────────────────────────────
-    const imuMag = imu ? Math.hypot(imu.dx, imu.dy) : 0;
-    if (imuMag > IMU_FAST_THRESHOLD && imu) {
-      shiftAnchors(imu.dx, imu.dy);
-      displayCtx.clearRect(0, 0, DW, DH);
-      drawEdgeAnchors(displayCtx, computeToDisplay);
-      drawWires(displayCtx, DW, DH);
-      drawUserAnchors(displayCtx, DW, DH);
-      requestAnimationFrame(loop);
-      return;
-    }
 
     frameCount++;
 
@@ -128,12 +124,12 @@ export function startVision(
         }
       }
 
-      // Global fallback (no IMU blend — optical flow only)
-      // IMU is too noisy on phones to trust for the global estimate.
       const finalDx = globalValid ? globalDx : 0;
       const finalDy = globalValid ? globalDy : 0;
 
-      // ── Per-anchor tracking ────────────────────────────────────────────
+      // ── Per-anchor tracking + edge warning ────────────────────────────
+      const warn = { top: false, bottom: false, left: false, right: false };
+
       if (prevGray && prevGray.cols === currGray.cols) {
         for (const a of getAnchors()) {
 
@@ -147,12 +143,11 @@ export function startVision(
             continue;
           }
 
-          // Is this anchor comfortably inside the frame?
-          const EDGE_MARGIN = 80;
-          const anchorOnScreen = (
-            a.wx > EDGE_MARGIN && a.wx < DW - EDGE_MARGIN &&
-            a.wy > EDGE_MARGIN && a.wy < DH - EDGE_MARGIN
-          );
+          // Edge warning — fires when anchor is within EDGE_WARN_MARGIN of any side
+          if (a.wy < EDGE_WARN_MARGIN)        warn.top    = true;
+          if (a.wy > DH - EDGE_WARN_MARGIN)   warn.bottom = true;
+          if (a.wx < EDGE_WARN_MARGIN)         warn.left   = true;
+          if (a.wx > DW - EDGE_WARN_MARGIN)    warn.right  = true;
 
           const aComputeX = a.wx * displayToCompute;
           const aComputeY = a.wy * displayToCompute;
@@ -173,23 +168,10 @@ export function startVision(
           if (a.trackPoints.length >= 3) {
             const local = computeFlow(cv, prevGray, currGray, a.trackPoints, LK_WIN, LK_LEVELS);
             if (local && local.count >= 2) {
-              const ldx = local.dx * computeToDisplay;
-              const ldy = local.dy * computeToDisplay;
-
-              if (anchorOnScreen || !imu) {
-                // Fully on-screen: pure optical flow, no IMU.
-                // IMU phone noise causes the jumping you observed.
-                a.wx += ldx;
-                a.wy += ldy;
-              } else {
-                // Near edge: small IMU blend to help with border instability
-                const imuW = 0.15;
-                a.wx += ldx * (1 - imuW) + imu.dx * imuW;
-                a.wy += ldy * (1 - imuW) + imu.dy * imuW;
-              }
+              a.wx += local.dx * computeToDisplay;
+              a.wy += local.dy * computeToDisplay;
               a.trackPoints = local.nextPoints;
             } else {
-              // LK failed — global flow fallback, no IMU
               a.wx += finalDx;
               a.wy += finalDy;
               a.trackPoints = [];
@@ -201,6 +183,8 @@ export function startVision(
           }
         }
       }
+
+      edgeWarning = warn;
 
       if (frameCount % 4 === 0) {
         const blur  = new cv.Mat();
