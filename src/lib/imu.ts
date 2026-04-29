@@ -21,9 +21,9 @@ let granted = false;
 
 let focalLengthPx = 800;
 
-// ✅ tuned limits
-const MAX_GAMMA = 10;  // horizontal tilt cap
-const MAX_BETA  = 18;  // vertical tilt cap
+// Tightened caps — phone gamma is very noisy when device is held vertical
+const MAX_GAMMA = 4;   // was 10 — kills more horizontal noise
+const MAX_BETA  = 10;  // was 18 — tighter vertical cap too
 
 export function setFocalLength(canvasWidth: number) {
   focalLengthPx = canvasWidth / (2 * Math.tan((70 * Math.PI) / 360));
@@ -49,7 +49,6 @@ export async function startIMU(): Promise<boolean> {
 
 function handle(e: DeviceOrientationEvent) {
   if (e.alpha === null || e.beta === null || e.gamma === null) return;
-
   last = curr;
   curr = {
     alpha: e.alpha,
@@ -74,17 +73,14 @@ export function getIMUDelta(W: number, H: number): IMUDelta | null {
   const dGamma = wrap(curr.gamma - last.gamma);
   const dBeta  = wrap(curr.beta  - last.beta);
 
-  // ❌ kill bad horizontal spikes
+  // Kill noisy spikes
   if (Math.abs(dGamma) > MAX_GAMMA) return null;
-
-  // ✅ allow vertical but cap extreme
-  const safeBeta = Math.abs(dBeta) < MAX_BETA ? dBeta : 0;
+  if (Math.abs(dBeta)  > MAX_BETA)  return null;
 
   const dx = focalLengthPx * Math.tan((dGamma * Math.PI) / 180);
-  const dy = focalLengthPx * Math.tan((safeBeta * Math.PI) / 180);
+  const dy = focalLengthPx * Math.tan((dBeta  * Math.PI) / 180);
 
-  // ✅ light clamp (extra safety)
-  const max = Math.min(W, H) * 0.02;
+  const max = Math.min(W, H) * 0.015; // was 0.02 — tighter clamp
 
   const clampedDx = Math.max(-max, Math.min(max, dx));
   const clampedDy = Math.max(-max, Math.min(max, dy));

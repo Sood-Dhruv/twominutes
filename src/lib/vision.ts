@@ -1,18 +1,4 @@
 // vision.ts — anchor-relative architecture
-// Wires track automatically by following their owner anchor.
-//
-// Dual-canvas strategy (correct approach):
-//   - displayCanvas: full native resolution — AR overlay drawn here
-//   - computeCanvas: offscreen canvas, explicitly sized to a SCALED-DOWN
-//     version of the display video dimensions. We call:
-//       computeCtx.drawImage(video, 0, 0, CW, CH)
-//     which scales the frame to CW×CH before OpenCV reads it.
-//     This guarantees identical aspect ratio and full-frame coverage.
-//     No second camera stream needed — one video, two canvases.
-//
-//   Scale factors:
-//     computeToDisplay = DW / CW  (multiply compute-space → display-space)
-//     displayToCompute = CW / DW  (multiply display-space → compute-space)
 
 import { getAnchors, applyWorldShift as shiftAnchors } from "./anchors";
 import { getWires, getActiveWire, getWireWorldPoints } from "./wires";
@@ -24,13 +10,12 @@ let prevGray: any = null;
 let currentLoopId = 0;
 let frameCount = 0;
 
-// Max pixel count on the longer edge of the compute canvas.
 const COMPUTE_MAX_DIM = 480;
 
 const IMU_FAST_THRESHOLD = 4;
 const LK_WIN    = 21;
 const LK_LEVELS = 3;
-const MAX_DISP  = 60; // in compute-space pixels
+const MAX_DISP  = 60;
 
 const TARGET_TRACK_POINTS  = 12;
 const INITIAL_LATCH_RADIUS = 120;
@@ -73,9 +58,6 @@ export function startVision(
   }
 
   function resizeComputeCanvas(vw: number, vh: number) {
-    // Scale so the longer dimension equals COMPUTE_MAX_DIM, preserving AR.
-    // drawImage(video, 0, 0, CW, CH) — 5-arg form — scales the entire
-    // source frame to CW×CH. Not a crop. Works on all devices/orientations.
     const scale = Math.min(1, COMPUTE_MAX_DIM / Math.max(vw, vh));
     computeCanvas.width  = Math.round(vw * scale);
     computeCanvas.height = Math.round(vh * scale);
@@ -146,27 +128,17 @@ export function startVision(
         }
       }
 
-      let finalDx = 0, finalDy = 0;
-      if (imu && globalValid) {
-        const imuW = Math.min(0.25, 0.05 + (1 - imu.confidence) * 0.20);
-        finalDx = globalDx * (1 - imuW) + imu.dx * imuW;
-        finalDy = globalDy * (1 - imuW) + imu.dy * imuW;
-      } else if (globalValid) {
-        finalDx = globalDx; finalDy = globalDy;
-      } else if (imu) {
-        finalDx = imu.dx * 0.5; finalDy = imu.dy * 0.5;
-      }
+      // Global fallback (no IMU blend — optical flow only)
+      // IMU is too noisy on phones to trust for the global estimate.
+      const finalDx = globalValid ? globalDx : 0;
+      const finalDy = globalValid ? globalDy : 0;
 
       // ── Per-anchor tracking ────────────────────────────────────────────
       if (prevGray && prevGray.cols === currGray.cols) {
         for (const a of getAnchors()) {
 
-          // ── Off-screen freeze ──────────────────────────────────────────
-          // If the anchor is well outside the visible frame, stop updating
-          // it. Applying global flow to an off-screen anchor just
-          // accumulates error every frame. Freeze it and force a relatch
-          // when it comes back into view.
-          const OFFSCREEN_MARGIN = 150; // px in display space
+          // Off-screen freeze
+          const OFFSCREEN_MARGIN = 150;
           if (
             a.wx < -OFFSCREEN_MARGIN || a.wx > DW + OFFSCREEN_MARGIN ||
             a.wy < -OFFSCREEN_MARGIN || a.wy > DH + OFFSCREEN_MARGIN
@@ -174,6 +146,13 @@ export function startVision(
             a.trackPoints = [];
             continue;
           }
+
+          // Is this anchor comfortably inside the frame?
+          const EDGE_MARGIN = 80;
+          const anchorOnScreen = (
+            a.wx > EDGE_MARGIN && a.wx < DW - EDGE_MARGIN &&
+            a.wy > EDGE_MARGIN && a.wy < DH - EDGE_MARGIN
+          );
 
           const aComputeX = a.wx * displayToCompute;
           const aComputeY = a.wy * displayToCompute;
@@ -196,11 +175,21 @@ export function startVision(
             if (local && local.count >= 2) {
               const ldx = local.dx * computeToDisplay;
               const ldy = local.dy * computeToDisplay;
-              const imuW = imu ? Math.min(0.25, 0.05 + (1 - imu.confidence) * 0.20) : 0;
-              a.wx += imu ? ldx * (1 - imuW) + imu.dx * imuW : ldx;
-              a.wy += imu ? ldy * (1 - imuW) + imu.dy * imuW : ldy;
+
+              if (anchorOnScreen || !imu) {
+                // Fully on-screen: pure optical flow, no IMU.
+                // IMU phone noise causes the jumping you observed.
+                a.wx += ldx;
+                a.wy += ldy;
+              } else {
+                // Near edge: small IMU blend to help with border instability
+                const imuW = 0.15;
+                a.wx += ldx * (1 - imuW) + imu.dx * imuW;
+                a.wy += ldy * (1 - imuW) + imu.dy * imuW;
+              }
               a.trackPoints = local.nextPoints;
             } else {
+              // LK failed — global flow fallback, no IMU
               a.wx += finalDx;
               a.wy += finalDy;
               a.trackPoints = [];

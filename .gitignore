@@ -45,3 +45,4 @@ next-env.d.ts
 
 public/opencv.js
 public/opencv_js.wasm
+.vercel
